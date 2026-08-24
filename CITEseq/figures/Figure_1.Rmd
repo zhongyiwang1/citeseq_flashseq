@@ -1,0 +1,409 @@
+---
+title: "Figure 1"
+output:
+  html_document: default
+  html_notebook: default
+---
+
+
+<!--
+ Title   : Figure_1.Rmd
+ Assay   : CITE-seq
+ Purpose : Generate manuscript Figure 1 (CITE-seq).
+ Inputs  : Released CITE-seq object (submission: CITEseq/processed/CITEseq_processed_final.rds).
+ Outputs : Figure 1 panels.
+ Author  : Zhongyi Wang <zhongyi.wang@novartis.com>
+ Date    : 2026-07-28
+ Note    : Paths are wired to the bundled submission data for reproducibility;
+           figures and result tables are written into this (the script's) folder.
+-->
+
+```{r Global options, eval=TRUE, warning=FALSE, message=FALSE, echo=FALSE}
+rm(list=ls())
+library(knitr)
+library(rmdformats)
+opts_chunk$set(eval=TRUE, echo=FALSE, cache=FALSE, cache.lazy=FALSE, prompt=FALSE,
+               tidy=FALSE, comment=NA, message=FALSE, warning=FALSE)
+opts_knit$set(width=75)
+```
+
+```{r Dependencies}
+library(Matrix)
+library(DT)
+library(Seurat)
+library(Rtsne)
+library(ggplot2)
+library(RColorBrewer)
+library(pheatmap)
+library(tidyr)
+library(dplyr)
+library(stringr)
+library(cowplot) # `plot_grid` and `ggsave2` function
+library(reshape2) # `melt`
+library(foreach)
+library(knitr)
+library(data.table)
+library(tibble)  # for `rownames_to_column` and `column_to_rownames`
+set.seed(123)
+options(stringsAsFactors=FALSE, max.print=1000)
+# Figures and result tables are written into this folder (the script directory).
+source("../../lib/analysis_utils/scrnaseq/functions.R")
+```
+
+
+```{r}
+seuset <- readr::read_rds("../../../CITEseq/processed/CITEseq_processed_final.rds")
+
+rawTable <- GetAssayData(seuset,layer="counts")
+logTable <- GetAssayData(seuset,layer="data")
+
+UMAPemberdings <- seuset@reductions$wnn.umap@cell.embeddings
+metaTable <- cbind(as.data.frame(UMAPemberdings,stringsAsFactors = FALSE), 
+                   as.data.frame(seuset@meta.data,stringsAsFactors = FALSE), 
+                   as.data.frame(Idents(seuset),stringsAsFactors = FALSE))
+```
+
+# Figure 1B
+
+```{r}
+p <- SCpubr::do_DimPlot(seuset, reduction = "wnn.umap", label = TRUE, group.by = "cell_type_level1", repel = TRUE, plot.axes = TRUE, 
+                        label.size = 2, pt.size = 1.5, raster = TRUE, plot_cell_borders = TRUE) + NoLegend() +
+     theme(axis.title.x=element_text(colour="black", size=10), axis.text.x=element_text(colour="black",size=0),
+           axis.title.y=element_text(colour="black", size=10), axis.text.y=element_text(colour="black", size=0),
+           legend.title=element_text(colour="black", size=10), legend.text=element_text(colour="black", size=8)) +
+     labs(title = NULL) + ylab("UMAP2") + xlab("UMAP1")
+
+ggsave2(plot = p, 
+       filename ="Figure_1B.pdf", 
+       width=4.5, height=4.5, dpi=400)
+p
+```
+
+# Figure 1C
+
+```{r}
+markers.to.plot <- c(
+                     "MS4A1", "CD79A", # B cells; CD79A for mature B cells; CD27 for plasma cells
+                     "LYZ", # CD14+ monocytes;
+                     "FCGR3A", # CD16+ monocytes;
+                     "CD4", "IL7R", "CCR7",# CD4+ T cells; ITGAE and FOXP3 for Tregs; CD45RA/CD45RO for naive/memory T cells
+                     "CD8A", "CD8B", "CD3E", "KLRG1", # CD8+ T cells; CD45RA/CD45RO for naive/memory T cells; KLRG1 for effector T cells; FAS for activated CD8+ T cells
+                     "LILRA4", # Dendritic cells; "CLEC4C"
+                     "SPINK2", "PRSS57", # HSCs;   
+                     "GNLY", "NKG7", "NCAM1", # NK cells; NCAM1 for NKT together with CD16/FCGR3A
+                     "PPBP"  # Platelets, "ITGA2B"
+                     )
+
+seuset$cell_type_level1 <- factor(seuset$cell_type_level1, levels = rev(sort(unique(seuset$cell_type_level1))))
+
+p <- DotPlot(seuset, features = markers.to.plot, cols = c("blue", "red"), dot.scale = 8, group.by = "cell_type_level1") + RotatedAxis() +
+      theme(axis.title.x=element_text(colour="black", size=10), axis.text.x=element_text(colour="black",size=8),
+            axis.title.y=element_text(colour="black", size=10), axis.text.y=element_text(colour="black", size=8),
+            legend.title=element_text(colour="black", size=10), legend.text=element_text(colour="black", size=8))
+
+ggsave2(plot = p,
+       filename ="Figure_1C.pdf",
+       width=6.5, height=4.2, dpi=400)
+p
+```
+
+# Figure 1D
+
+```{r}
+p <- table(metaTable$cell_type_level1)
+abundance <- list()
+for(i in 1:length(p)){
+  sub <- metaTable[which(metaTable$cell_type_level1 %in% names(p)[i]),]
+    cl <- unique(sub$orig.ident)
+    res<-lapply(cl, function(y){
+      df <- data.frame(perc = round(dim(sub[which(sub$orig.ident %in% y),])[1]/p[i]*100,2), 
+                       orig.ident=y, Cell_type=names(p)[i])
+      return(df)
+    })
+    abundance[[i]] <- do.call(rbind, res)
+  }
+  abundance <- do.call(rbind, abundance)
+### Percentage of cells
+abundance$orig.ident <- factor(abundance$orig.ident, levels = as.character(sort(unique(abundance$orig.ident))))
+abundance$Cell_type <- factor(abundance$Cell_type, levels = as.character(unique(abundance$Cell_type)))
+p <- ggplot(data=abundance, aes(x=Cell_type, y=perc, fill=orig.ident)) +
+    geom_bar(stat="identity", colour="grey10") + theme_classic() + labs(fill = "Donor") +
+    labs(title=unique(sub$Cell_type), x="", y="Percentage of cells") + 
+    scale_fill_manual(values=colorspace::qualitative_hcl(length(levels(abundance$orig.ident)), palette="Dark 3")) +
+    theme(axis.title.x=element_text(size=10), axis.text.x=element_text(size=8, angle=30, hjust=1, vjust=1), 
+          axis.title.y=element_text(size=10), axis.text.y=element_text(size=8), axis.ticks.x=element_blank(),
+          legend.key.size = unit(0.4, 'cm')) + 
+  ggtitle("")
+print(p)
+
+ggsave2(plot = p, 
+       filename ="Figure_1D.pdf", 
+       width=5.5, height=4.2, dpi=400)
+```
+
+# Figure 1E
+
+```{r}
+# This will create/overwrite the metadata column `cell_type_level3`
+# based on the text in `cell_type_level1`
+
+seuset$cell_type_level3 <- dplyr::case_when(
+  # --- T cells ---
+  grepl("\\bT\\s*cells?\\b", seuset$cell_type_level1, ignore.case = TRUE) ~ "T cells",
+  grepl("\\bCD4\\b|\\bCD8\\b|\\bTCM\\b|\\bCTLs?\\b", seuset$cell_type_level1, ignore.case = TRUE) ~ "T cells",
+
+  # --- B cells ---
+  grepl("\\bB\\s*cells?\\b", seuset$cell_type_level1, ignore.case = TRUE) ~ "B cells",
+
+  # --- Other immune cells ---
+  grepl("\\bNKT\\s*cells?\\b", seuset$cell_type_level1, ignore.case = TRUE) ~ "Other cells",
+  grepl("NK\\s*cells?", seuset$cell_type_level1, ignore.case = TRUE) ~ "Other cells",
+  grepl("Dendritic\\s*cells?", seuset$cell_type_level1, ignore.case = TRUE) ~ "Other cells",
+  grepl("monocytes?", seuset$cell_type_level1, ignore.case = TRUE) ~ "Other cells",
+  grepl("\\bHSCs?\\b", seuset$cell_type_level1, ignore.case = TRUE) ~ "Other cells",
+  grepl("Platelets?", seuset$cell_type_level1, ignore.case = TRUE) ~ "Other cells",
+
+  # default
+  TRUE ~ "Other cells"
+)
+
+# (Optional) make it an ordered factor for plotting consistency
+seuset$cell_type_level3 <- factor(
+  seuset$cell_type_level3,
+  levels = c("T cells", "B cells", "Other cells")
+)
+
+seuset$cell_type_level3 <- factor(seuset$cell_type_level3, levels = as.character(rev(sort(unique(seuset$cell_type_level3)))))
+
+p <- FeatureScatter(seuset, feature1 = "adt_CD3", feature2 = "adt_CD20", group.by = "cell_type_level3") + 
+     theme(axis.title.x=element_text(colour="black", size=10), axis.text.x=element_text(colour="black",size=8),
+           axis.title.y=element_text(colour="black", size=10), axis.text.y=element_text(colour="black", size=8),
+           legend.title=element_text(colour="black", size=10), legend.text=element_text(colour="black", size=8)) +
+     xlab("CD3 protein") + ylab("CD20 protein") + geom_hline(yintercept=1.4, linetype="dashed") + geom_vline(xintercept=1, linetype="dashed")
+p
+
+ggsave2(plot = p, 
+       filename ="Figure_1E.pdf", 
+       width=4.7, height=4, dpi=400)
+```
+
+# Figure 1F
+
+```{r}
+p <- scCustomize::Cluster_Highlight_Plot(seurat_object = seuset, cluster_name = c("CD3+CD20+ T cells","CD3+CD20+ B cells"), pt.size = 0.5,
+                                    highlight_color = c("navy","forestgreen")) +
+      theme(axis.title.x=element_text(colour="black", size=10), axis.text.x=element_text(colour="black",size=8),
+          axis.title.y=element_text(colour="black", size=10), axis.text.y=element_text(colour="black", size=8),
+          legend.title=element_text(colour="black", size=10), legend.text=element_text(colour="black", size=8)) +
+     labs(title = NULL) + ylab("UMAP2") + xlab("UMAP1")
+ggsave2(plot = p, 
+       filename ="Figure_1F.pdf", 
+       width=4, height=4, dpi=400)
+p
+```
+
+# Figure 1G-I
+
+```{r, eval=TRUE}
+seuset <- readr::read_rds("../../../CITEseq/processed/CITEseq_processed_final.rds")
+
+CD4Tcells <- subset(seuset, idents = stringr::str_subset(unique(seuset@meta.data$cell_type_level2), "CD4\\+"))
+CD8Tcells <- subset(seuset, idents = stringr::str_subset(unique(seuset@meta.data$cell_type_level2), "CD8\\+"))
+Idents(seuset, cells = colnames(CD4Tcells)) <- "CD4+ T cells"
+Idents(seuset, cells = colnames(CD8Tcells)) <- "CD8+ T cells"
+seuset_sub <- subset(seuset, idents = c("CD4+ T cells", "CD8+ T cells", "B cells", "CD3+CD20+ B cells", "CD3+CD20+ T cells"))
+Idents(seuset_sub) <- factor(Idents(seuset_sub), levels = c("B cells", "CD3+CD20+ B cells", "CD4+ T cells", "CD8+ T cells", "CD3+CD20+ T cells"))
+```
+
+# Figure 1G
+
+### Differential expression analysis between CD3+CD20+ T cells and CD3+CD20+ B cells
+Significantly upregulated (Sig.Up) and downregulated (Sig.Down) genes in `CD3+CD20+ T cells` are shown in <span style="color: green;">**green**</span> and <span style="color: pink;">**pink**</span>, respectively. Only the top 10 up- or down-regulated genes are labelled with gene symbols.  
+
+```{r, fig.width=4.5, fig.height=4.5, fig.align='center', eval=TRUE}
+DefaultAssay(seuset_sub) <- 'RNA'
+CD3CD20TcellsVSCD3CD20Bcells <- FindMarkers(seuset_sub, 
+                                            ident.1 = "CD3+CD20+ T cells", 
+                                            ident.2 = "CD3+CD20+ B cells", 
+                                            logfc.threshold = 0, min.pct = 0, test.use = "wilcox")
+
+source("../../lib/analysis_utils/rnaseq/enhancedVolcano.R")
+CD3CD20TcellsVSCD3CD20Bcells$SYMBOL <- rownames(CD3CD20TcellsVSCD3CD20Bcells)
+names(CD3CD20TcellsVSCD3CD20Bcells) <- c("p_val","log2FoldChange","pct.1","pct.2","padj","SYMBOL")
+antibody_gene_protein_names <- readr::read_delim("../../lib/anno/gene_protein_names.txt")
+# IntGenes = c("CD3D","CD3E","CD3G","CD4","CD8A","CD8B","MS4A1","CD19","CD22","HLA-DRA","CD79A","CD79B","BANK1")
+(p <- EnhancedVolcano(res = CD3CD20TcellsVSCD3CD20Bcells, pCutoff = 0.05, LFCcutoff = 0, nGenes = 10, max_overlaps = Inf, textSize = 8)) 
+cowplot::ggsave2(plot = p, filename = "Figure_1G.pdf", 
+                 width = 2.8, height = 4.2, dpi = 400)
+write.table(CD3CD20TcellsVSCD3CD20Bcells, "Figure_1G_DEresults.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+```{r GO enrichment anlysis - CD3CD20TcellsVSCD3CD20Bcells, eval=TRUE}
+CD3CD20TcellsVSCD3CD20Bcells <- read.delim("Figure_1G_DEresults.txt")
+rownames(CD3CD20TcellsVSCD3CD20Bcells) <- CD3CD20TcellsVSCD3CD20Bcells$SYMBOL
+
+source("../../lib/analysis_utils/rnaseq/rnafunc.R")
+source("../../lib/analysis_utils/rnaseq/gopathway.R")
+sig.up <- CD3CD20TcellsVSCD3CD20Bcells %>% dplyr::filter(padj < 0.05, log2FoldChange > 0) 
+sig.down <- CD3CD20TcellsVSCD3CD20Bcells %>% dplyr::filter(padj < 0.05, log2FoldChange < 0)
+message(paste0(length(sig.up$SYMBOL), " significantly upregulated genes"))
+message(paste0(length(sig.down$SYMBOL), " significantly downregulated genes"))
+rm(sig.up); rm(sig.down)
+
+library(org.Hs.eg.db); db <- org.Hs.eg.db
+geneIDs <- biomaRt::select(db, 
+                           keys = CD3CD20TcellsVSCD3CD20Bcells$SYMBOL, 
+                           columns = c("ENSEMBL","SYMBOL","ENTREZID","GENENAME"), 
+                           keytype = "SYMBOL")
+
+res <- CD3CD20TcellsVSCD3CD20Bcells %>% 
+       dplyr::left_join(geneIDs) %>% 
+       dplyr::rename(gene_symbol = SYMBOL) %>%
+       dplyr::rename(ensembl_gene_id = ENSEMBL) %>%
+       dplyr::rename(entrezgene_id = ENTREZID) %>%
+       dplyr::rename(gene_name = GENENAME) 
+
+# #### Pathway enrichment analysis
+BPlist_up <- GoPathwayAnalysis(res = res, species = "human", title = "CD3CD20TcellsVSCD3CD20Bcells", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5,
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.up_only = TRUE)
+
+BPlist_down <- GoPathwayAnalysis(res = res, species = "human", title = "CD3CD20TcellsVSCD3CD20Bcells", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5,
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.down_only = TRUE)
+
+write.table(BPlist_up[["sig.up"]], "Figure_1G_sig.up_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+write.table(BPlist_down[["sig.down"]], "Figure_1G_sig.down_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+# Figure 1H
+
+### Differential expression analysis between CD3+CD20+ T cells and all other T cells
+Significantly upregulated (Sig.Up) and downregulated (Sig.Down) genes in `CD3+CD20+ T cells` are shown in <span style="color: green;">**green**</span> and <span style="color: pink;">**pink**</span>, respectively. Only the top 10 up- or down-regulated genes are labelled with gene symbols. 
+```{r, fig.width=4.5, fig.height=4.5, fig.align='center', eval=TRUE}
+DefaultAssay(seuset_sub) <- 'RNA'
+CD3CD20TcellsVSTcells <- FindMarkers(seuset_sub, 
+                                     ident.1 = "CD3+CD20+ T cells", 
+                                     ident.2 = stringr::str_subset(unique(Idents(seuset_sub)), pattern = "CD[48]\\+"), 
+                                     logfc.threshold = 0, min.pct = 0, test.use = "wilcox")
+
+source("../../lib/analysis_utils/rnaseq/enhancedVolcano.R")
+CD3CD20TcellsVSTcells$SYMBOL <- rownames(CD3CD20TcellsVSTcells)
+names(CD3CD20TcellsVSTcells) <- c("p_val","log2FoldChange","pct.1","pct.2","padj","SYMBOL")
+(p <- EnhancedVolcano(res = CD3CD20TcellsVSTcells, pCutoff = 0.05, LFCcutoff = 0, nGenes = 10, max_overlaps = Inf, textSize = 8))
+cowplot::ggsave2(plot = p, filename = "Figure_1H.pdf", 
+                 width = 2.8, height = 4.2, dpi = 400)
+write.table(CD3CD20TcellsVSTcells, "Figure_1H_DEresults.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+```{r GO enrichment anlysis - CD3CD20TcellsVSTcells, eval=TRUE}
+CD3CD20TcellsVSTcells <- read.delim("Figure_1H_DEresults.txt")
+rownames(CD3CD20TcellsVSTcells) <- CD3CD20TcellsVSTcells$SYMBOL
+
+source("../../lib/analysis_utils/rnaseq/rnafunc.R")
+source("../../lib/analysis_utils/rnaseq/gopathway.R")
+sig.up <- CD3CD20TcellsVSTcells %>% dplyr::filter(padj < 0.05, log2FoldChange > 0) 
+sig.down <- CD3CD20TcellsVSTcells %>% dplyr::filter(padj < 0.05, log2FoldChange < 0)
+message(paste0(length(sig.up$SYMBOL), " significantly upregulated genes"))
+message(paste0(length(sig.down$SYMBOL), " significantly downregulated genes"))
+rm(sig.up); rm(sig.down)
+
+library(org.Hs.eg.db); db <- org.Hs.eg.db
+geneIDs <- biomaRt::select(db, 
+                           keys = CD3CD20TcellsVSTcells$SYMBOL, 
+                           columns = c("ENSEMBL","SYMBOL","ENTREZID","GENENAME"), 
+                           keytype = "SYMBOL")
+
+res <- CD3CD20TcellsVSTcells %>% 
+       dplyr::left_join(geneIDs) %>% 
+       dplyr::rename(gene_symbol = SYMBOL) %>%
+       dplyr::rename(ensembl_gene_id = ENSEMBL) %>%
+       dplyr::rename(entrezgene_id = ENTREZID) %>%
+       dplyr::rename(gene_name = GENENAME) 
+
+# #### Pathway enrichment analysis
+BPlist_up <- GoPathwayAnalysis(res = res, species = "human", title = "CD3CD20TcellsVSTcells", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5, 
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.up_only = TRUE)
+
+BPlist_down <- GoPathwayAnalysis(res = res, species = "human", title = "CD3CD20TcellsVSTcells", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5,
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.down_only = TRUE)
+
+write.table(BPlist_up[["sig.up"]], "Figure_1H_sig.up_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+write.table(BPlist_down[["sig.down"]], "Figure_1H_sig.down_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+# Figure 1I
+
+### Differential expression analysis between CD3+CD20+ B cells and other B cells
+Significantly upregulated (Sig.Up) and downregulated (Sig.Down) genes in `CD3+CD20+ B cells` are shown in <span style="color: green;">**green**</span> and <span style="color: pink;">**pink**</span>, respectively. Only the top 10 up- or down-regulated genes are labelled with gene symbols. 
+
+```{r, fig.width=4.5, fig.height=4.5, fig.align='center', eval=TRUE}
+DefaultAssay(seuset_sub) <- 'RNA'
+CD3CD20BcellsVSBcells <- FindMarkers(seuset_sub, 
+                                     ident.1 = "CD3+CD20+ B cells", 
+                                     ident.2 = "B cells", 
+                                     logfc.threshold = 0, min.pct = 0, test.use = "wilcox")
+
+source("../../lib/analysis_utils/rnaseq/enhancedVolcano.R")
+CD3CD20BcellsVSBcells$SYMBOL <- rownames(CD3CD20BcellsVSBcells)
+names(CD3CD20BcellsVSBcells) <- c("p_val","log2FoldChange","pct.1","pct.2","padj","SYMBOL")
+(p <- EnhancedVolcano(res = CD3CD20BcellsVSBcells, pCutoff = 0.05, LFCcutoff = 0, nGenes = 10, max_overlaps = Inf, textSize = 8))
+# (p <- EnhancedVolcano(res = CD3CD20BcellsVSBcells, pCutoff = 0.05, LFCcutoff = 0, nGenes = 10, max_overlaps = Inf, textSize = 8, IntGenes = c("PAX5","PRDM1")))
+cowplot::ggsave2(plot = p, filename = "Figure_1I.pdf", 
+                 width = 2.8, height = 4.2, dpi = 400)
+write.table(CD3CD20BcellsVSBcells, "Figure_1I_DEresults.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+```{r}
+CD3CD20BcellsVSBcells <- read.delim("Figure_1I_DEresults.txt")
+rownames(CD3CD20BcellsVSBcells) <- CD3CD20BcellsVSBcells$SYMBOL
+
+source("../../lib/analysis_utils/rnaseq/rnafunc.R")
+source("../../lib/analysis_utils/rnaseq/gopathway.R")
+sig.up <- CD3CD20BcellsVSBcells %>% dplyr::filter(padj < 0.05, log2FoldChange > 0) 
+sig.down <- CD3CD20BcellsVSBcells %>% dplyr::filter(padj < 0.05, log2FoldChange < 0)
+message(paste0(length(sig.up$SYMBOL), " significantly upregulated genes"))
+message(paste0(length(sig.down$SYMBOL), " significantly downregulated genes"))
+
+library(org.Hs.eg.db); db <- org.Hs.eg.db
+geneIDs <- biomaRt::select(db, 
+                           keys = CD3CD20BcellsVSBcells$SYMBOL, 
+                           columns = c("ENSEMBL","SYMBOL","ENTREZID","GENENAME"), 
+                           keytype = "SYMBOL")
+
+res <- CD3CD20BcellsVSBcells %>% 
+       dplyr::left_join(geneIDs) %>% 
+       dplyr::rename(gene_symbol = SYMBOL) %>%
+       dplyr::rename(ensembl_gene_id = ENSEMBL) %>%
+       dplyr::rename(entrezgene_id = ENTREZID) %>%
+       dplyr::rename(gene_name = GENENAME) 
+
+# #### Pathway enrichment analysis
+BPlist_up <- GoPathwayAnalysis(res = res, species = "human", title = "CD3CD20BcellsVSBcells", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5,
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.up_only = TRUE)
+
+BPlist_down <- GoPathwayAnalysis(res = res, species = "human", title = "CD3CD20BcellsVSBcells", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5,
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.down_only = TRUE)
+
+write.table(BPlist_up[["sig.up"]], "Figure_1I_sig.up_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+write.table(BPlist_down[["sig.down"]], "Figure_1I_sig.down_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+# Session info
+```{r}
+sessionInfo()
+```
+

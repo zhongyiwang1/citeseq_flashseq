@@ -1,0 +1,364 @@
+---
+title: "Figure 7"
+output:
+  html_document: default
+  html_notebook: default
+---
+
+
+<!--
+ Title   : Figure_7.Rmd
+ Assay   : FLASH-seq
+ Purpose : Generate manuscript Figure 7 (FLASH-seq).
+ Inputs  : Released FLASH-seq DESeq2 objects (submission: FLASHseq/processed/{deseq2_dataset,deseq2_results_between_cell_groups,DESeq2_DE_results_between_sample_types_for_each_cell_group}.rds).
+ Outputs : Figure 7 panels.
+ Author  : Zhongyi Wang <zhongyi.wang@novartis.com>
+ Date    : 2026-07-28
+ Note    : Paths are wired to the bundled submission data for reproducibility;
+           figures and result tables are written into this (the script's) folder.
+-->
+
+```{r Global options, eval=TRUE, warning=FALSE, message=FALSE, echo=FALSE}
+rm(list=ls())
+library(knitr)
+library(rmdformats)
+opts_chunk$set(eval=TRUE, echo=FALSE, cache=FALSE, cache.lazy=FALSE, prompt=FALSE,
+               tidy=FALSE, comment=NA, message=FALSE, warning=FALSE)
+opts_knit$set(width=75)
+```
+
+```{r Dependencies}
+library(Matrix)
+library(DT)
+library(rsvd)
+library(scater)
+library(scran)
+library(Seurat)
+library(Rtsne)
+library(ggrepel)
+library(ggplot2)
+library(ggpubr)
+library(RColorBrewer)
+library(pheatmap)
+library(tidyr)
+library(dplyr)
+library(stringr)
+library(cowplot) # `plot_grid` and `ggsave2` function
+library(reshape2) # `melt`
+library(foreach)
+library(knitr)
+library(data.table)
+library(tibble)  # for `rownames_to_column` and `column_to_rownames`
+library(DESeq2)  # for rowData()/colData()/counts() on the DESeqDataSet
+library(ggbreak)  # broken axes to show outlier genes at true coordinates
+set.seed(123)
+options(stringsAsFactors=FALSE, max.print=1000)
+source("../../lib/analysis_utils/scrnaseq/functions.R")
+```
+
+```{r}
+my_cols_3 <- c("#E69F00", "#56B4E9")
+theme_set(theme_cowplot())
+```
+
+```{r}
+deseq.ds <- readr::read_rds("../../../FLASHseq/processed/deseq2_dataset.rds")
+deseq.ds <- deseq.ds[, !deseq.ds$cell_group %in% c("CD3-CD20+")] # remove CD20+ B cells
+
+counts <- DESeq2::counts(deseq.ds)
+row_data <- rowData(deseq.ds)
+col_data <- as.data.frame(colData(deseq.ds))
+rownames(counts) <- row_data$gene_symbol
+```
+
+# Figure 7A
+
+```{r, fig.align='center', fig.height=5, fig.width=7}
+df <- col_data %>% group_by(donor_id, cell_group, sample_type) %>% dplyr::tally() %>%
+      dplyr::mutate(group = paste(sample_type, cell_group, sep = "_"))
+# scales::show_col(pal_npg("nrc", alpha = 0.6)(10))
+
+(p <- ggplot(df, aes(x=donor_id, y=n, fill=cell_group)) +
+  geom_bar(stat="identity", color="black", position=position_dodge()) +
+  scale_fill_manual(values=my_cols_3) + 
+  facet_grid(~ sample_type) +
+  ylab("Number of cells") + xlab("Donor ID") + 
+  #geom_text(aes(label=n), vjust=1.6, color="black", position = position_dodge(0.9), size=4.5) +
+  theme_classic2()) + 
+  theme(legend.position="top", strip.background = element_rect(fill = "lightblue2"),
+        strip.text = element_text(colour = 'black', face = "bold"))
+
+ggsave2(plot = p, filename = "Figure_7A.pdf", 
+        width = 5, height = 2.5, dpi = 500)
+```
+
+# Figure 7B
+
+```{r, fig.align='center', fig.height=10, fig.width=7}
+col_data <- as.data.frame(colData(deseq.ds))
+col_data$MS4A1 <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000156738", ]+1)
+col_data$CD3D <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000167286", ]+1)
+col_data$CD3E <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000198851", ]+1)
+col_data$CD3G <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000160654", ]+1)
+
+my_comparisons <- list(c("CD3+CD20-", "CD3+CD20+"), c("CD3-CD20+", "CD3+CD20-"), c("CD3-CD20+", "CD3+CD20+"))
+
+p <- ggboxplot(col_data, x = "cell_group",
+          y = c("MS4A1", "CD3D", "CD3E", "CD3G"),
+          combine = TRUE, add = "jitter", 
+          color = "cell_group", palette = my_cols_3, 
+          xlab = "", ylab = "Normalized expression", 
+          add.params = list(size = 1.5, jitter = 0.4, shape = "sample_type")
+          ) + 
+    stat_compare_means(comparisons = my_comparisons) + 
+    theme(legend.position="right", strip.background = element_rect(fill = "lightblue2"),
+          strip.text=element_text(colour = 'black', face = "bold"), 
+          axis.title.x=element_text(colour="black", size=12), axis.text.x=element_text(colour="black",size=10, angle = 45, hjust=1),
+          axis.title.y=element_text(colour="black", size=12), axis.text.y=element_text(colour="black", size=10),
+          legend.title=element_text(colour="black", size=12), legend.text=element_text(colour="black", size=10))
+p
+ggsave2(plot = p, filename = "Figure_7B.pdf", 
+        width = 4.5, height = 5.5, dpi = 500)
+```
+
+# Figure 7C
+
+```{r, fig.width=4, fig.height=3.5}
+# Compute variance per gene 
+gene.vars <- apply(log2(counts(deseq.ds, normalized = TRUE) + 1), 1, var)
+
+# Get normalized counts for top 1k most variable genes
+geneVar.counts <- log2(counts(deseq.ds, normalized = TRUE) + 1)
+geneVar.counts <- geneVar.counts[order(gene.vars, decreasing = TRUE)[1:1000],] # or all genes: nrow(geneVar.counts)
+
+# Perform PCA 
+countVar.pca <- prcomp(t(geneVar.counts), center=TRUE, scale.=TRUE)
+countVarPca.summary <- summary(countVar.pca)$importance
+```
+
+```{r, fig.width=8, fig.height=5}
+plt_obj <- countVar.pca$x %>%
+           tibble::as_tibble() %>%
+           dplyr::mutate(sample_id = rownames(countVar.pca$x)) %>% 
+           dplyr::left_join(., tibble::as_tibble(colData(deseq.ds))) 
+
+p <- ggplot(plt_obj, aes(x = PC1, y = PC2, col = cell_group)) + 
+      geom_point(aes(shape = sample_type), size = 1.5) + 
+      xlab(sprintf('PC1 (%s%%)', round(100*countVarPca.summary[2,1], 1))) + 
+      ylab(sprintf('PC2 (%s%%)', round(100*countVarPca.summary[2,2], 1))) + 
+      theme_cowplot() + theme(legend.position="right") + scale_color_manual(values=my_cols_3) +
+      theme(axis.title.x=element_text(colour="black", size=12), axis.text.x=element_text(colour="black",size=10),
+            axis.title.y=element_text(colour="black", size=12), axis.text.y=element_text(colour="black", size=10),
+            legend.title=element_text(colour="black", size=12), legend.text=element_text(colour="black", size=10))
+
+ggsave2(plot = p, filename = "Figure_7C.pdf", 
+        width = 5, height = 2.8, dpi = 300)
+```
+
+# Figure 7D
+
+```{r, results='asis', fig.width=6, fig.height=5}
+deseq.results <- readr::read_rds("../../../FLASHseq/processed/deseq2_results_between_cell_groups.rds")
+
+# Filter DEseq results
+deseq.results <- deseq.results %>% filter(!is.na(padj)) %>% ungroup 
+
+# Prepare vulcano plot labels
+volcano.labels <- deseq.results %>%
+  filter(!is.na(padj)) %>%
+  group_by(contrast, cond) %>%
+  arrange(padj) %>%
+  filter(padj < 0.05) %>%
+  filter(abs(log2FoldChange) > 0) %>%
+  mutate(rank_padj = 1:length(padj)) %>%
+  arrange(desc(abs(log2FoldChange)))  %>%
+  mutate(rank_log2fc = 1:length(log2FoldChange)) %>%
+  filter(rank_padj <= 10) 
+
+# PLOT: Volcano plots for all contrasts
+cont = "CD3+CD20+ vs CD3+CD20-"
+cat('####', cont, '\n')
+YCAP <- 125  # cap -log10(padj): MS4A1 (padj=0 -> Inf) and BANK1 (~302) sit at the top edge
+XCAP <- 12   # cap log2 fold change: BANK1 (~23.5) sits at the right edge; MS4A1 (~11.7) shown at true value
+dplot <- deseq.results %>%
+  filter(contrast == cont) %>% 
+  dplyr::mutate(label = factor(label, levels = c(unique(label[str_detect(label, "Up-regulated")]),
+                                                 unique(label[str_detect(label, "Down-regulated")]),
+                                                 unique(label[str_detect(label, "Not significant")])))) %>% 
+  dplyr::mutate(y = pmin(-log10(padj), YCAP),
+                x = pmin(log2FoldChange, XCAP))
+
+# named palette matching Figure 7E: Up-regulated = green, Down-regulated = pink, Not significant = grey
+lab_lvls <- levels(dplot$label)
+pal <- setNames(rep(NA_character_, length(lab_lvls)), lab_lvls)
+pal[str_detect(lab_lvls, "Up-regulated")]    <- "#50A315"
+pal[str_detect(lab_lvls, "Down-regulated")]  <- "#E16A86"
+pal[str_detect(lab_lvls, "Not significant")] <- "grey"
+
+lab.df <- volcano.labels %>% filter(contrast == cont) %>%
+  dplyr::mutate(y = pmin(-log10(padj), YCAP), x = pmin(log2FoldChange, XCAP))
+
+gg.deseqVolcanoPlot <- dplot %>%
+  dplyr::arrange(desc(label)) %>%   # draw "Not significant" (grey) first so coloured points sit on top
+  ggplot(aes(x = x, y = y, col = label)) + 
+  geom_point() +
+  scale_color_manual(values = pal, breaks = lab_lvls, name = NULL) + 
+  geom_text_repel(data = lab.df, 
+                  aes(label = gene_symbol), max.overlaps = Inf, seed = 42,
+                  box.padding = 0.3, point.padding = 0.2, size = 2.2, nudge_x = 0, nudge_y = 0,
+                  min.segment.length = 0, segment.size = 0.2, segment.color = 'grey50', colour = "black") +
+  xlab(bquote(~Log[2]~ 'fold change')) + ylab(bquote(~-Log[10]~italic(P))) + 
+  scale_x_continuous(breaks = c(0, 3, 6, 9, 12),
+                     labels = c("0", "3", "6", "9", ">12")) +      # right tick marked as >12 (log2FC capped)
+  scale_y_continuous(breaks = c(0, 25, 50, 75, 100, 125),
+                     labels = c("0", "25", "50", "75", "100", ">125")) +  # top tick marked as >125 (padj capped)
+  coord_cartesian(clip = "off") +
+  theme(legend.position = "top",
+        legend.margin = margin(0, 0, 0, 0),
+        legend.box.spacing = unit(2, "pt"),
+        legend.key.size = unit(7, "pt"),
+        strip.background = element_rect(fill = "lightblue2"),
+        strip.text = element_text(colour = 'black', face = "bold"),
+        axis.title = element_text(colour = "black", size = 12),
+        axis.text  = element_text(colour = "black", size = 10),
+        legend.text = element_text(colour = "black", size = 7.5)) + 
+  guides(color = guide_legend(ncol = 1, override.aes = list(size = 1.8)))
+print(gg.deseqVolcanoPlot)
+
+ggsave2(plot = gg.deseqVolcanoPlot, filename = "Figure_7D.pdf", 
+      width = 3.0, height = 4.2, dpi = 400)
+
+#### DE results
+df <- deseq.results %>%
+  filter(contrast == cont) %>% 
+  dplyr::mutate(label = factor(label, levels = c(unique(label[str_detect(label, "Up-regulated")]),
+                                                 unique(label[str_detect(label, "Down-regulated")]),
+                                                 unique(label[str_detect(label, "Not significant")])))) %>% 
+  dplyr::mutate(SYMBOL = gene_symbol) %>% as.data.frame()
+write.table(df, "Figure_7D_DEresults.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+# Figure 7E
+
+```{r, results='asis', fig.width=6, fig.height=5}
+deseq.results <- readr::read_rds("../../../FLASHseq/processed/DESeq2_DE_results_between_sample_types_for_each_cell_group.rds")
+
+# Filter DEseq results
+deseq.results <- deseq.results %>% filter(!is.na(padj)) %>% ungroup 
+
+# Prepare vulcano plot labels
+volcano.labels <- deseq.results %>%
+filter(!is.na(padj)) %>%
+group_by(contrast, cond) %>%
+arrange(padj) %>%
+filter(padj < 0.05) %>%
+filter(abs(log2FoldChange) > 0) %>%
+mutate(rank_padj = 1:length(padj)) %>%
+arrange(desc(abs(log2FoldChange)))  %>%
+mutate(rank_log2fc = 1:length(log2FoldChange)) %>%
+filter(rank_padj <= 10) 
+
+# PLOT: Volcano plots for all contrasts
+cont = "CD3+CD20+: CSF vs PBMC"
+cat('####', cont, '\n')
+gg.deseqVolcanoPlot <- deseq.results %>%
+  filter(contrast == cont) %>% 
+  dplyr::mutate(label = factor(label, levels = c(unique(label[str_detect(label, "Up-regulated")]),
+                                                 unique(label[str_detect(label, "Down-regulated")]),
+                                                 unique(label[str_detect(label, "Not significant")])))) %>% 
+  ggplot(aes(x = log2FoldChange, y = -log10(padj), col = label)) + 
+  geom_point() +
+  scale_color_manual(values = c("#50A315", "#E16A86", 'grey'), name = NULL) + 
+  geom_text_repel(data = filter(volcano.labels, contrast == cont), 
+                  aes(label = gene_symbol), max.overlaps = Inf, seed = 42,
+                  box.padding = 0.25, point.padding = 1e-06, size = 2.2, nudge_x = 0, nudge_y = 0,
+                  min.segment.length = 0, segment.size  = 0.2, segment.color = 'grey50', colour = "black") +
+  xlab(bquote(~Log[2]~ 'fold change')) + ylab(bquote(~-Log[10]~italic(P))) + 
+  theme(legend.position = "top",
+        legend.margin = margin(0, 0, 0, 0),
+        legend.box.spacing = unit(2, "pt"),
+        legend.key.size = unit(7, "pt"),
+        legend.text = element_text(colour = "black", size = 7.5),
+        axis.title = element_text(colour = "black", size = 12),
+        axis.text  = element_text(colour = "black", size = 10),
+        strip.background = element_rect(fill = "lightblue2"),
+        strip.text = element_text(colour = 'black', face = "bold")) + 
+  guides(color = guide_legend(ncol = 1, override.aes = list(size = 1.8)))
+print(gg.deseqVolcanoPlot)
+
+ggsave2(plot = gg.deseqVolcanoPlot, filename = "Figure_7E.pdf", 
+      width = 3.0, height = 4.2, dpi = 400)
+
+#### DE results
+df <- deseq.results %>%
+  filter(contrast == cont) %>% 
+  dplyr::mutate(label = factor(label, levels = c(unique(label[str_detect(label, "Up-regulated")]),
+                                                 unique(label[str_detect(label, "Down-regulated")]),
+                                                 unique(label[str_detect(label, "Not significant")])))) %>% 
+  dplyr::mutate(SYMBOL = gene_symbol) %>% as.data.frame()
+write.table(df, "Figure_7E_DEresults.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+```
+
+
+```{r, results='asis', fig.width=10, fig.height=10, fig.align='center', eval=TRUE}
+res <- read.delim("Figure_7E_DEresults.txt")
+rownames(df) <- make.unique(df[,"SYMBOL"] , sep = "_")
+
+source("../../lib/analysis_utils/rnaseq/rnafunc.R")
+source("../../lib/analysis_utils/rnaseq/gopathway.R")
+# #### Pathway enrichment analysis
+BPlist_up <- GoPathwayAnalysis(res = res, species = "human", title = "CD20TcellsCSFvsPBMC", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5,
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.up_only = TRUE)
+
+BPlist_down <- GoPathwayAnalysis(res = res, species = "human", title = "CD20TcellsCSFvsPBMC", pCutoff = 0.05, 
+                            working_directory = ".", showCategoryNum = 5,
+                            LFCcutoff = 0, GO = TRUE, internal = FALSE, KEGG = FALSE, sig.down_only = TRUE)
+
+write.table(BPlist_up[["sig.up"]], "Figure_7E_sig.up_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+write.table(BPlist_down[["sig.down"]], "Figure_7E_sig.down_BP.txt", 
+            quote = FALSE, sep = "\t", row.names = FALSE, col.names = TRUE)
+
+BPlist <- list()
+BPlist[["sig.up"]] <- BPlist_up[["sig.up"]] %>% drop_na(ID) %>% arrange(p.adjust) %>% head(20) %>% arrange(desc(Count))
+BPlist[["sig.down"]] <- BPlist_down[["sig.down"]] %>% drop_na(ID) %>% arrange(p.adjust) %>% head(20) %>% arrange(desc(Count))
+BPlist[["sig.up"]]$type <- rep("Up-regulated", dim(BPlist[["sig.up"]])[1])
+BPlist[["sig.down"]]$type <- rep("Down-regulated", dim(BPlist[["sig.down"]])[1])
+
+tbl <- rbind(BPlist[["sig.up"]], BPlist[["sig.down"]])
+tbl$type <- factor(tbl$type, levels = c("Up-regulated", "Down-regulated"))
+
+tbl <- tbl %>% drop_na(ID) %>% arrange(desc(Count)) # remove GO IDs with NAs
+tbl$GeneRatio <- round(sapply(tbl$GeneRatio, function(x) as.numeric(unlist(strsplit(x, "/"))[1]) / 
+                                as.numeric(unlist(strsplit(x, "/"))[2])),3)
+
+tbl$Description <- factor(tbl$Description, levels = rev(unique(c(BPlist[["sig.up"]]$Description, 
+                                                                 BPlist[["sig.down"]]$Description))))
+
+##
+(df_GO <- ggplot(tbl, aes(x = GeneRatio, y = Description)) + 
+  geom_point(aes(size = Count, color = p.adjust)) +
+  theme_bw(base_size = 7) +
+  scale_colour_gradient(limits=c(0, 0.10), low="red") +
+  ylab(NULL) + ggtitle("") +
+  facet_grid(.~type) +
+  theme(axis.text=element_text(size=8), 
+        axis.title=element_text(size=7), 
+        strip.text.x=element_text(size=7),
+        axis.text.x=element_text(colour="black"), 
+        axis.text.y=element_text(colour="black")) + 
+  guides(
+    color = guide_colorbar(order = 1),
+    fill = guide_legend(order = 0)
+  ))
+
+ggsave2(plot=df_GO, filename="Figure_7E_pathway_analysis.pdf", width=8, height=7, dpi=400)
+```
+
+# Session info
+```{r}
+sessionInfo()
+```

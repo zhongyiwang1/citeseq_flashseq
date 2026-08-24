@@ -1,0 +1,155 @@
+---
+title: "Figure S1"
+output:
+  html_document: default
+  html_notebook: default
+---
+
+
+<!--
+ Title   : Figure_S1.Rmd
+ Assay   : CITE-seq
+ Purpose : Generate manuscript Figure S1 (CITE-seq singlet/doublet comparison).
+ Inputs  : Per-cell source data (Figure_S1_source_data.csv, bundled next to this
+           script). It carries, for every released CITE-seq cell, the demuxafy
+           multi-program doublet consensus (`MajoritySinglet_DropletType`,
+           majority vote across scDblFinder, scds, Scrublet and Solo), the cell
+           annotation (`cell_type_level2`), the UMI count (`nCount_RNA`) and the
+           detected-gene count (`nFeature_RNA`).
+ Outputs : Figure S1 panels.
+             A - Proportion of singlets/doublets per cell type.
+             B - UMI-count distribution for the two double-positive populations.
+             C - Gene-count distribution for the two double-positive populations.
+ Author  : Zhongyi Wang <zhongyi.wang@novartis.com>
+ Date    : 2026-07-29
+ Note    : Paths are wired to the bundled submission data for reproducibility;
+           figures are written into this (the script's) folder. The source-data
+           table was extracted once from the CITE-seq object that retains the
+           demuxafy consensus columns (see _geo_transfer/extract_figS1_source.R).
+-->
+
+```{r Global options, eval=TRUE, warning=FALSE, message=FALSE, echo=FALSE}
+rm(list=ls())
+library(knitr)
+opts_chunk$set(eval=TRUE, echo=FALSE, cache=FALSE, cache.lazy=FALSE, prompt=FALSE,
+               tidy=FALSE, comment=NA, message=FALSE, warning=FALSE)
+opts_knit$set(width=75)
+```
+
+```{r Dependencies}
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(cowplot) # `plot_grid` and `ggsave2` function
+set.seed(123)
+options(stringsAsFactors=FALSE, max.print=1000)
+# Figures are written into this folder (the script directory).
+```
+
+
+```{r Load source data}
+src <- read.csv("Figure_S1_source_data.csv", check.names = FALSE)
+
+# Colour code (singlet = brown, doublet = light blue) and stable class order.
+class_cols <- c(singlet = "#A6611A", doublet = "#9ECAE1")
+src$MajoritySinglet_DropletType <- factor(src$MajoritySinglet_DropletType,
+                                          levels = c("doublet", "singlet"))
+
+# `cell_type_level2` order used in the manuscript figure (drives the y-axis of
+# panel A after `coord_flip`), with the display relabelling of three populations.
+ct_levels <- c("CD3+CD20+ B cells", "CD3+CD20+ T cells", "CD4+ naive T cells",
+               "NK cells", "CD4+ TCMs", "CD8+ CTLs", "B cells", "CD4+ T cells MS",
+               "CD8+ naive T cells", "NKT cells", "Platelets", "CD14+ monocytes",
+               "CD8+ TCMs", "Dendritic cells", "CD16+ monocytes", "HSCs")
+relabel <- c("CD3+CD20+ B cells" = "CD3+ B cells",
+             "CD3+CD20+ T cells" = "CD20+ T cells",
+             "CD4+ T cells MS"   = "CD4+ T cells")
+disp_of <- function(x) ifelse(x %in% names(relabel), relabel[x], x)
+disp_levels <- disp_of(ct_levels)
+
+src$cell_type_disp <- factor(disp_of(src$cell_type_level2), levels = disp_levels)
+```
+
+# Figure S1A
+
+```{r Figure S1A}
+propA <- src %>%
+  dplyr::count(cell_type_disp, MajoritySinglet_DropletType, name = "nCells") %>%
+  dplyr::group_by(cell_type_disp) %>%
+  dplyr::mutate(pctCells = 100 * nCells / sum(nCells)) %>%
+  dplyr::ungroup()
+
+pA <- ggplot(propA, aes(x = cell_type_disp, y = pctCells,
+                        fill = MajoritySinglet_DropletType)) +
+  geom_col(width = 0.8) +
+  coord_flip() +
+  scale_fill_manual(values = class_cols, breaks = c("singlet", "doublet")) +
+  scale_y_continuous(expand = c(0, 0)) +
+  labs(x = NULL, y = "Cell Proportion (%)", fill = NULL) +
+  theme_classic(base_size = 13) +
+  theme(axis.text = element_text(colour = "black"),
+        axis.title = element_text(colour = "black"),
+        legend.position = "top",
+        legend.justification = "center")
+
+ggsave2(plot = pA, filename = "Figure_S1A.pdf", width = 4.2, height = 5.6, dpi = 400)
+pA
+```
+
+# Figure S1B
+
+```{r Figure S1B}
+dp_levels <- c("CD3+ B cells", "CD20+ T cells")
+dpDat <- src %>%
+  dplyr::filter(cell_type_disp %in% dp_levels) %>%
+  dplyr::mutate(cell_type_disp = factor(as.character(cell_type_disp), levels = dp_levels))
+
+pB <- ggplot(dpDat, aes(x = cell_type_disp, y = nCount_RNA,
+                        fill = MajoritySinglet_DropletType)) +
+  geom_boxplot(outlier.size = 0.6, position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = class_cols, breaks = c("doublet", "singlet")) +
+  labs(x = NULL, y = "UMI count", fill = NULL) +
+  theme_classic(base_size = 13) +
+  theme(axis.text = element_text(colour = "black"),
+        axis.title = element_text(colour = "black"),
+        legend.position = c(0.98, 0.98),
+        legend.justification = c(1, 1))
+
+ggsave2(plot = pB, filename = "Figure_S1B.pdf", width = 4.4, height = 3.2, dpi = 400)
+pB
+```
+
+# Figure S1C
+
+```{r Figure S1C}
+pC <- ggplot(dpDat, aes(x = cell_type_disp, y = nFeature_RNA,
+                        fill = MajoritySinglet_DropletType)) +
+  geom_boxplot(outlier.size = 0.6, position = position_dodge(width = 0.8)) +
+  scale_fill_manual(values = class_cols, breaks = c("doublet", "singlet")) +
+  labs(x = NULL, y = "Gene count", fill = NULL) +
+  theme_classic(base_size = 13) +
+  theme(axis.text = element_text(colour = "black"),
+        axis.title = element_text(colour = "black"),
+        legend.position = c(0.98, 0.98),
+        legend.justification = c(1, 1))
+
+ggsave2(plot = pC, filename = "Figure_S1C.pdf", width = 4.4, height = 3.2, dpi = 400)
+pC
+```
+
+# Figure S1 (assembled)
+
+```{r Figure S1 combined, fig.width=10, fig.height=6}
+right <- plot_grid(pB, pC, ncol = 1, labels = c("B", "C"), label_size = 16)
+figS1 <- plot_grid(pA, right, ncol = 2, rel_widths = c(1, 1),
+                   labels = c("A", ""), label_size = 16)
+ggsave2(plot = figS1, filename = "Figure_S1.pdf", width = 10, height = 6, dpi = 400)
+figS1
+```
+
+## SessionInfo
+
+```{r sessionInfo}
+Sys.time()
+sessionInfo()
+```

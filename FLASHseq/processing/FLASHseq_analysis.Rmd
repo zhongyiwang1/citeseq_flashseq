@@ -1,0 +1,916 @@
+---
+title: "QC and DESeq2 analysis"
+author: "Zhongyi Wang"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+output:
+  html_document:
+    toc: true
+editor_options:
+  chunk_output_type: console
+---
+
+
+<!--
+ Title   : FLASHseq_analysis.Rmd
+ Assay   : FLASH-seq (pipeline step 2)
+ Purpose : QC and DESeq2 differential-expression analysis of the FLASH-seq data.
+ Inputs  : FLASH-seq count matrices (submission: FLASHseq/count_matrices/).
+ Outputs : Released DESeq2 objects (submission: FLASHseq/processed/deseq2_dataset.rds, deseq2_results_between_cell_groups.rds, DESeq2_DE_results_between_sample_types_for_each_cell_group.rds).
+ Author  : Zhongyi Wang <zhongyi.wang@novartis.com>
+ Date    : 2026-07-28
+ Note    : Internal filesystem paths were replaced with placeholders
+           (<PROJECT_DIR>, <RAW_DATA_DIR>, <ANALYSIS_UTILS>, <PIPELINE_DIR>,
+           <SEQ_RUN>, <USER_DIR>, <HOME>) for public release.
+-->
+
+```{r basic info, include=FALSE}
+rm(list=ls())
+# Genome reference: Ensembl release 98
+```
+
+```{r setup, include=FALSE}
+# https://yihui.org/knitr/options/
+knitr::opts_chunk$set(eval=TRUE, echo=FALSE, warning=FALSE, message=FALSE, comment = NA)
+```
+
+```{r load packages, set paths and define parameters, include=TRUE}
+# Install and load packages
+# Note: load the tidybulk and tidySummarizedExperiment libraries after the tidyverse core packages for best integration.
+packages = c("BiocManager", "devtools", "workflowr", "tidyverse", "ComplexHeatmap", 
+             "GOfuncR","cowplot", "ggrepel", "ggsci", "rmdformats", "reshape2", "DT", "DEGreport",
+             "DESeq2", "ggplot2","rtracklayer", "biomaRt", "SummarizedExperiment", "ggpubr",
+             "edgeR", "IRanges", "Mus.musculus","rebook", "plotly", "GGally", "tidybulk", 
+             "tidySummarizedExperiment", "Homo.sapiens","dorothea", "RPostgreSQL", 
+             "org.Hs.eg.db", "dittoSeq", "ggvenn", "downloadthis")
+# Set install_missing <- TRUE to auto-install any missing packages (off by default for reproducibility)
+install_missing <- FALSE
+if (install_missing) {
+  if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+  missing_pkgs <- packages[!packages %in% rownames(installed.packages())]
+  if (length(missing_pkgs)) BiocManager::install(missing_pkgs)
+}
+invisible(lapply(packages, library, character.only = TRUE))
+
+# Set project and output paths
+data.path <- 'data'
+deseq2.path <- 'output/deseq2'
+figure.path <- 'output/figures'
+if (!dir.exists(figure.path)) dir.create(figure.path)
+if (!dir.exists(deseq2.path)) dir.create(deseq2.path)
+
+# Load other functions
+source("<ANALYSIS_UTILS>/rnaseq/rnafunc.R")
+```
+
+```{r color and theme setup, include=TRUE}
+my_cols_3 <- c("#999999", "#E69F00", "#56B4E9")
+
+theme_set(theme_cowplot())
+```
+
+## Preprocess RNA-seq data
+
+Build a DESeq2 object with count data and corresponding metadata.   
+Filter out lowly-/un-expressed genes using a threshold of at least 1 count in 25% of the samples.  
+
+```{r preprocess data and build deseq2 dataset}
+deseq2.rds <- file.path(deseq2.path, 'deseq2_dataset.rds')
+if (!file.exists(deseq2.rds)) {
+  
+  count.file <- list.files(data.path, pattern = 'gene.cnt$', full.names = TRUE, recursive = TRUE)
+  
+  # Load count matrix from file
+  count.data1 <- readr::read_tsv(count.file[1]) %>% as.data.frame()
+  count.data2 <- readr::read_tsv(count.file[2]) %>% as.data.frame()
+  stopifnot(count.data1$Id == count.data2$Id)
+  count.data <- cbind(count.data1, count.data2)
+  rownames(count.data) <- count.data$Id
+  count.data <- count.data %>% dplyr::select(-c(Id)) # drop Id column
+  
+  # Retrieve gene annotation using BioMart
+  gene.annot <- get_gene_info_biomart(ids = row.names(count.data), mart_dataset = "human", version = 98, 
+                                      removeMT = FALSE, removePseudogenes = TRUE, proteinCodingOnly = TRUE) %>%
+                  dplyr::as_tibble() %>%
+                  dplyr::select(ensembl_gene_id, gene_symbol, entrezgene_id, gene_biotype, chromosome_name, description) %>%
+                  dplyr::group_by(ensembl_gene_id) %>%  dplyr::mutate(rank = 1:length(ensembl_gene_id)) %>%
+                  dplyr::filter(rank == 1) %>% dplyr::select(-rank) %>% dplyr::distinct_all() %>% 
+                  dplyr::mutate(rname = ensembl_gene_id) %>% tibble::column_to_rownames(., var = "rname") %>% 
+                  as.data.frame() 
+  
+  count.data <- count.data[rownames(gene.annot),]
+  stopifnot(rownames(count.data) == rownames(gene.annot))
+  
+  # Load metadata for each sample 
+  meta.file <- list.files(data.path, full.names = TRUE, pattern = '*Data_Release_info*', recursive = TRUE)
+  meta.data1 <- readr::read_delim(meta.file[1], delim = "\t", col_names = TRUE) %>% dplyr::as_tibble()
+  meta.data2 <- readr::read_delim(meta.file[2], delim = "\t", col_names = TRUE) %>% dplyr::as_tibble()
+  stopifnot(colnames(meta.data1) == colnames(meta.data2))
+  meta.data <- rbind(meta.data1, meta.data2)
+  
+  colnames(meta.data) <- stringr::str_to_lower(colnames(meta.data)) %>% gsub('( %| \\(.*|-)', '', .) %>% gsub(' ', '_', .)
+  meta.data <- meta.data %>% 
+                 dplyr::select(sample_id, lab_sample_id, sample_name, replicate_group) %>% 
+                 distinct() %>% 
+                 dplyr::mutate(donor_sample = sapply(stringr::str_split(replicate_group, ", ",  n = 2), "[", 1)) %>%
+                 tidyr::separate(donor_sample, sep = "_", c('donor_id', 'sample_type')) %>%
+                 dplyr::mutate(cell_group = sapply(stringr::str_split(replicate_group, ", ",  n = 2), "[", 2)) %>%
+                 dplyr::mutate(cell_group = factor(cell_group, levels = c("CD3-CD20+","CD3+CD20-","CD3+CD20+"))) %>%
+                 dplyr::mutate(cell_type = stringr::str_replace_all(cell_group, "\\+", "pos")) %>%
+                 dplyr::mutate(cell_type = stringr::str_replace_all(cell_type, "\\-", "neg")) %>%
+                 dplyr::mutate(cell_type = factor(cell_type, levels = c("CD3negCD20pos","CD3posCD20neg","CD3posCD20pos"))) %>%
+                 dplyr::arrange(sample_name) %>% dplyr::distinct_all() %>% 
+                 dplyr::mutate(rname = sample_id) %>% 
+                 tibble::column_to_rownames(., var = "rname") %>% 
+                 as.data.frame()
+  
+  meta.data <- check_and_reorder_metadata(count.data, meta.data)
+  #colnames(count.data) <- rownames(meta.data) <- meta.data[,"cell_name"]
+
+  # Create a DESeq2 object
+  deseq.ds <- DESeq2::DESeqDataSetFromMatrix(countData = round(count.data), # DESeq2::counts(deseq.ds)
+                                             colData = meta.data[colnames(count.data),],# colData(deseq.ds)
+                                             rowData = gene.annot[rownames(count.data),], # rowData(deseq.ds)
+                                             design =  ~ cell_type) # design(deseq.ds)
+  deseq.ds$cell_type <- relevel(deseq.ds$cell_type, ref = "CD3posCD20neg")
+  
+  # Add additional metadata (#detected genes)
+  colData(deseq.ds)$log10_n_detected_genes <- log10(apply(counts(deseq.ds), 2, function(c) sum(c != 0)))
+  
+  deseq.ds_orig <- deseq.ds
+  # Only keep samples with non-zero count
+  deseq.ds <- deseq.ds[,-which(colSums(counts(deseq.ds)) == 0)]
+  
+  # Only keep samples with > 1000 detected genes
+  deseq.ds <- deseq.ds[,which(deseq.ds$log10_n_detected_genes > 3)]
+  
+  # Filter out un-/lowly- expressed genes
+  deseq.ds <- deseq.ds[rowSums(counts(deseq.ds) > 1) > 0.25 * ncol(deseq.ds), ]
+  
+  # Compute size factors
+  deseq.ds <- DESeq2::estimateSizeFactors(deseq.ds)
+  
+  # add CD3 & CD20 expression value
+  colData(deseq.ds)$MS4A1 <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000156738", ]+1)
+  colData(deseq.ds)$CD3D  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000167286", ]+1)
+  colData(deseq.ds)$CD3E  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000198851", ]+1)
+  colData(deseq.ds)$CD3G  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000160654", ]+1)
+  # remove CD3+CD20+ cells with no CD3 or CD20 RNA expression
+  deseq.ds <- deseq.ds[,-which(deseq.ds$cell_group == "CD3+CD20+" & 
+                                 (deseq.ds$MS4A1 == 0 | deseq.ds$CD3D == 0 | deseq.ds$CD3E == 0 | deseq.ds$CD3G == 0))]
+  # remove CD3+CD20- cells with MS4A1 or without CD3 RNA expression
+  deseq.ds <- deseq.ds[,-which(deseq.ds$cell_group == "CD3+CD20-" & 
+                                 (deseq.ds$MS4A1 > 0 | deseq.ds$CD3D == 0 | deseq.ds$CD3E == 0 | deseq.ds$CD3G == 0 ))]  
+  # remove CD3-CD20+ cells without MS4A1 or with CD3 RNA expression
+  deseq.ds <- deseq.ds[,-which(deseq.ds$cell_group == "CD3-CD20+" & 
+                                 (deseq.ds$MS4A1 == 0 | deseq.ds$CD3D > 0 | deseq.ds$CD3E > 0 | deseq.ds$CD3G > 0 ))]
+  
+  # Flag cells that passed QC
+  deseq.ds_orig$is.considered <- dplyr::case_when(colnames(deseq.ds_orig) %in% colnames(deseq.ds) ~ TRUE, TRUE ~ FALSE)
+  
+  readr::write_rds(deseq.ds, file = deseq2.rds)
+} else {
+  deseq.ds <- readr::read_rds(deseq2.rds)
+}
+```
+
+### Sample metadata
+
+```{r sample metadata}
+df <- colData(deseq.ds) %>% as.data.frame() %>%
+      dplyr::select(sample_id, donor_id, cell_group)
+DT::datatable(df, rownames = FALSE)
+```
+
+### Read count per gene
+
+```{r read count per gene}
+counts <- DESeq2::counts(deseq.ds)
+row_data <- rowData(deseq.ds)
+col_data <- as.data.frame(colData(deseq.ds))
+
+rownames(counts) <- row_data$gene_symbol
+DT::datatable(counts)
+```
+
+```{r, fig.align='center', fig.height=5, fig.width=7}
+df <- col_data %>% group_by(donor_id, cell_group, sample_type) %>% dplyr::tally() %>%
+      dplyr::mutate(group = paste(sample_type, cell_group, sep = "_"))
+# scales::show_col(pal_npg("nrc", alpha = 0.6)(10))
+
+(p <- ggplot(df, aes(x=donor_id, y=n, fill=cell_group)) +
+  geom_bar(stat="identity", color="black", position=position_dodge()) +
+  scale_fill_manual(values=my_cols_3) + 
+  facet_grid(~ sample_type) +
+  ylab("Number of cells") + xlab("Donor ID") + 
+  geom_text(aes(label=n), vjust=1.6, color="black", position = position_dodge(0.9), size=4.5) +
+  theme_classic2()) + 
+  theme(legend.position="top", strip.background = element_rect(fill = "lightblue2"),
+        strip.text = element_text(colour = 'black', face = "bold"))
+ggsave2(plot = p, filename = file.path(figure.path, "Cells_per_group.pdf"), width = 10, height = 5, dpi = 500)
+
+```
+
+
+```{r}
+mito_genes <- read_csv("<USER_DIR>/annotation/human_mitochondrial genome_HGNC_group1972.csv")
+ribo_genes <- read_csv("<USER_DIR>/annotation/human_ribosomal_proteins_HGNC_group1054.csv")
+
+tactiv_genes <- GOfuncR::get_anno_genes(go_ids = as.character("GO:0042110"), database = 'Homo.sapiens')
+tdiff_genes <- GOfuncR::get_anno_genes(go_ids = as.character("GO:0030217"), database = 'Homo.sapiens')
+immuneResponse_genes <- GOfuncR::get_anno_genes(go_ids = as.character("GO:0050778"), database = 'Homo.sapiens')
+
+anno_data <- rowData(deseq.ds)
+counts <- DESeq2::counts(deseq.ds)
+row_data <- rowData(deseq.ds)
+col_data <- colData(deseq.ds) %>% as.data.frame()
+rownames(counts) <- row_data$gene_symbol
+
+mito_counts <- counts[mito_genes$Gene_symbol[mito_genes$Gene_symbol %in% rownames(counts)],]
+ribo_counts <- counts[ribo_genes$Gene_symbol[ribo_genes$Gene_symbol %in% rownames(counts)],]
+tactiv_counts <- counts[tactiv_genes$gene[tactiv_genes$gene %in% rownames(counts)],]
+tdiff_counts <- counts[tdiff_genes$gene[tdiff_genes$gene %in% rownames(counts)],]
+immuneResponse_counts <- counts[immuneResponse_genes$gene[immuneResponse_genes$gene %in% rownames(counts)],]
+
+col_data["mito_perc"] = colSums(mito_counts) * 100 / colSums(counts)
+col_data["ribo_perc"] = colSums(ribo_counts) * 100 / colSums(counts)
+col_data["tactiv_perc"] = colSums(tactiv_counts) * 100 / colSums(counts)
+col_data["tdiff_perc"] = colSums(tdiff_counts) * 100 / colSums(counts)
+col_data["immuneResponse_perc"] = colSums(immuneResponse_counts) * 100 / colSums(counts)
+```
+
+<!-- ### Percentage of mitochondrial reads for each sample -->
+
+<!-- ```{r, echo=FALSE, include=FALSE} -->
+<!-- print(paste0(length(mito_genes$Gene_symbol[mito_genes$Gene_symbol %in% rownames(counts)]), " genes")) -->
+<!-- print(mito_genes$Gene_symbol[mito_genes$Gene_symbol %in% rownames(counts)]) -->
+<!-- ``` -->
+
+<!-- ```{r, fig.align='center', fig.height=5, fig.width=5} -->
+<!-- ggpubr::ggboxplot(col_data, x = "cell_group", y = "mito_perc",  -->
+<!--            fill = "cell_group", ggtheme = ggpubr::theme_pubr()) + scale_fill_manual(values=my_cols_3) -->
+<!-- ``` -->
+
+<!-- ### Percentage of ribosomal reads for each sample -->
+
+<!-- ```{r, echo=FALSE, include=FALSE} -->
+<!-- print(paste0(length(ribo_genes$Gene_symbol[ribo_genes$Gene_symbol %in% rownames(counts)]), " genes")) -->
+<!-- print(ribo_genes$Gene_symbol[ribo_genes$Gene_symbol %in% rownames(counts)]) -->
+<!-- ``` -->
+
+<!-- ```{r, fig.align='center', fig.height=5, fig.width=5} -->
+<!-- ggpubr::ggboxplot(col_data, x = "cell_group", y = "ribo_perc", -->
+<!--            fill = "cell_group", ggtheme = ggpubr::theme_pubr()) + scale_fill_manual(values=my_cols_3) -->
+<!-- ``` -->
+
+<!-- ### Percentage of reads from `GO:0042110`-related genes for each sample -->
+<!-- `GO:0042110` - T cell activation -->
+
+<!-- ```{r, echo=FALSE, include=FALSE} -->
+<!-- print(paste0(length(tactiv_genes$gene[tactiv_genes$gene %in% rownames(counts)]), " genes")) -->
+<!-- print(tactiv_genes$gene[tactiv_genes$gene %in% rownames(counts)]) -->
+<!-- ``` -->
+
+<!-- ```{r, fig.align='center', fig.height=5, fig.width=5} -->
+<!-- ggpubr::ggboxplot(col_data, x = "cell_group", y = "tactiv_perc", -->
+<!--            fill = "cell_group", ggtheme = ggpubr::theme_pubr()) + scale_fill_manual(values=my_cols_3) -->
+<!-- ``` -->
+
+<!-- ### Percentage of reads from `GO:0030217`-related genes for each sample -->
+<!-- `GO:0030217` - T cell differentiation -->
+
+<!-- ```{r, echo=FALSE, include=FALSE} -->
+<!-- print(paste0(length(tdiff_genes$gene[tdiff_genes$gene %in% rownames(counts)]), " genes")) -->
+<!-- print(tdiff_genes$gene[tdiff_genes$gene %in% rownames(counts)]) -->
+<!-- ``` -->
+
+<!-- ```{r, fig.align='center', fig.height=5, fig.width=5} -->
+<!-- ggpubr::ggboxplot(col_data, x = "cell_group", y = "tdiff_perc", -->
+<!--            fill = "cell_group", ggtheme = ggpubr::theme_pubr()) + scale_fill_manual(values=my_cols_3) -->
+<!-- ``` -->
+
+<!-- ### Percentage of reads from `GO:0050778`-related genes for each sample -->
+<!-- `GO:0050778` - positive regulation of immune response -->
+
+<!-- ```{r, echo=FALSE, include=FALSE} -->
+<!-- print(paste0(length(immuneResponse_genes$gene[immuneResponse_genes$gene %in% rownames(counts)]), " genes")) -->
+<!-- print(immuneResponse_genes$gene[immuneResponse_genes$gene %in% rownames(counts)]) -->
+<!-- ``` -->
+
+<!-- ```{r, fig.align='center', fig.height=5, fig.width=5} -->
+<!-- ggpubr::ggboxplot(col_data, x = "cell_group", y = "immuneResponse_perc", -->
+<!--            fill = "cell_group", ggtheme = ggpubr::theme_pubr()) + scale_fill_manual(values=my_cols_3) -->
+<!-- ``` -->
+
+```{r, fig.align='center', fig.height=10, fig.width=7}
+col_data <- as.data.frame(colData(deseq.ds))
+col_data$MS4A1 <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000156738", ]+1)
+col_data$CD3D <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000167286", ]+1)
+col_data$CD3E <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000198851", ]+1)
+col_data$CD3G <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000160654", ]+1)
+
+my_comparisons <- list(c("CD3+CD20-", "CD3+CD20+"), c("CD3-CD20+", "CD3+CD20-"), c("CD3-CD20+", "CD3+CD20+"))
+
+p <- ggboxplot(col_data, x = "cell_group",
+          y = c("MS4A1", "CD3D", "CD3E", "CD3G"),
+          combine = TRUE, add = "jitter", 
+          color = "cell_group", palette = my_cols_3, 
+          xlab = "", ylab = "Normalized expression", 
+          add.params = list(size = 1.5, jitter = 0.4, shape = "sample_type")
+          ) + 
+    theme(axis.text.x = element_text(angle = 45, hjust=1)) +
+    stat_compare_means(comparisons = my_comparisons) + 
+    theme(legend.position="right", strip.background = element_rect(fill = "lightblue2"),
+          strip.text = element_text(colour = 'black', face = "bold"))
+ggsave2(plot = p, filename = file.path(figure.path, "CD3_CD20.pdf"), width = 8, height = 10, dpi = 500)
+p
+```
+
+```{r, fig.align='center', fig.height=10, fig.width=7}
+col_data <- as.data.frame(colData(deseq.ds))
+col_data$NKG7 <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000105374", ]+1)
+col_data$GZMA  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000145649", ]+1)
+#col_data$GZMB  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000100453", ]+1)
+#col_data$GZMH  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000100450", ]+1)
+col_data$GZMK  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000113088", ]+1)
+col_data$GZMM  <- log(counts(deseq.ds, normalized=TRUE)[ "ENSG00000197540", ]+1)
+
+my_comparisons <- list(c("CD3+CD20-", "CD3+CD20+"), c("CD3-CD20+", "CD3+CD20-"), c("CD3-CD20+", "CD3+CD20+"))
+
+p <- ggboxplot(col_data, x = "cell_group",
+          y = c("NKG7", "GZMA", "GZMK", "GZMM"),
+          combine = TRUE, add = "jitter", 
+          color = "cell_group", palette = my_cols_3, 
+          xlab = "", ylab = "Normalized expression", 
+          add.params = list(size = 1.5, jitter = 0.4)
+          ) + theme(axis.text.x = element_text(angle = 45, hjust=1)) +
+    stat_compare_means(comparisons = my_comparisons) + 
+    theme(legend.position="top", strip.background = element_rect(fill = "lightblue2"),
+          strip.text = element_text(colour = 'black', face = "bold"))
+ggsave2(plot = p, filename = file.path(figure.path, "NKG7_GZMA.pdf"), width = 7, height = 10, dpi = 500)
+p
+```
+
+```{r download DESeq2 dataset object, include=FALSE, eval=FALSE}
+deseq.ds %>% 
+  download_this(
+    output_name = "DESeq2_dataset_object",
+    output_extension = ".rds",
+    button_label = "Download DESeq2 dataset object",
+    button_type = "default",
+    has_icon = TRUE,
+    icon = "fa fa-save"
+  )
+```
+
+## Quality control 
+
+### Data release email on the RNA-seq data
+
+### Additional QC 
+
+In this dataset, the distributions of the counts are not very different to each other before scaling,  
+but scaling does make the distributions more similar. 
+If we saw a sample with a very different distribution, we may need to investigate it.  
+```{r tidybulk, fig.width=9, fig.height=5}
+# tidybulk
+deseq.ds %>%
+  keep_abundant(factor_of_interest = cell_group) %>%
+  scale_abundance() %>%
+  pivot_longer(cols = c("counts", "counts_scaled"), names_to = "source", values_to = "abundance") %>%
+  ggplot(aes(x = abundance + 1, color = cell_group)) +
+  geom_density() +
+  facet_wrap(~source) +
+  scale_x_log10()
+```
+
+
+## Principal component analysis
+
+### Percentage of variance explained by each of the top 10 PCs  
+```{r pca_analysis_1, fig.width=4, fig.height=3.5}
+# Compute variance per gene 
+gene.vars <- apply(log2(counts(deseq.ds, normalized = TRUE) + 1), 1, var)
+
+# Get normalized counts for top 1k most variable genes
+geneVar.counts <- log2(counts(deseq.ds, normalized = TRUE) + 1)
+geneVar.counts <- geneVar.counts[order(gene.vars, decreasing = TRUE)[1:1000],] # or all genes: nrow(geneVar.counts)
+
+# Perform PCA 
+countVar.pca <- prcomp(t(geneVar.counts), center=TRUE, scale.=TRUE)
+countVarPca.summary <- summary(countVar.pca)$importance
+
+ggscreeplot(countVar.pca, type = 'pev')
+```
+
+* PC1, which accounts for 7.3% of total variance, separates the cells by CD3+ and CD3-.  
+* PC2, which accounts for 3.9% of total variance, separates the cells by sequencing depth.  
+```{r pca_plot_1, fig.width=8, fig.height=5}
+plt_obj <- countVar.pca$x %>%
+           tibble::as_tibble() %>%
+           dplyr::mutate(sample_id = rownames(countVar.pca$x)) %>% 
+           dplyr::left_join(., tibble::as_tibble(colData(deseq.ds))) 
+
+pca_plot1 <- ggplot(plt_obj, aes(x = PC1, y = PC2, col = cell_group)) + 
+      geom_point(aes(shape = sample_type), size = 3) + 
+      xlab(sprintf('PC1 (%s%%)', round(100*countVarPca.summary[2,1], 1))) + 
+      ylab(sprintf('PC2 (%s%%)', round(100*countVarPca.summary[2,2], 1))) + 
+      theme_cowplot() + 
+      theme(legend.position="right", strip.background = element_rect(fill = "lightblue2"),
+          strip.text = element_text(colour = 'black', face = "bold")) + 
+      theme(axis.title.x=element_text(colour="black", size=12), axis.text.x=element_text(colour="black",size=10),
+          axis.title.y=element_text(colour="black", size=12), axis.text.y=element_text(colour="black", size=10),
+          legend.title=element_text(colour="black", size=12), legend.text=element_text(colour="black", size=10)) + 
+      scale_color_manual(values=my_cols_3)
+
+pca_plot2 <- ggplot(plt_obj, aes(x = PC1, y = PC2, col = log10_n_detected_genes)) + 
+      geom_point(aes(shape = sample_type), size = 3) + 
+      xlab(sprintf('PC1 (%s%%)', round(100*countVarPca.summary[2,1], 1))) + 
+      ylab(sprintf('PC2 (%s%%)', round(100*countVarPca.summary[2,2], 1))) + 
+      theme_cowplot() + 
+      theme(legend.position="right", strip.background = element_rect(fill = "lightblue2"),
+          strip.text = element_text(colour = 'black', face = "bold")) + 
+      theme(axis.title.x=element_text(colour="black", size=12), axis.text.x=element_text(colour="black",size=10),
+          axis.title.y=element_text(colour="black", size=12), axis.text.y=element_text(colour="black", size=10),
+          legend.title=element_text(colour="black", size=12), legend.text=element_text(colour="black", size=10)) + 
+      scale_color_manual(values=my_cols_3)
+
+pca_plot1
+pca_plot2
+
+#(cowplot::plot_grid(pca_plot1, pca_plot2, ncol = 2))
+cowplot::ggsave2(plot = pca_plot1, filename = file.path(figure.path, paste0("PCA_allCells.pdf")), width = 4.2, height = 4.2)
+```
+
+
+### Exploring correlation between genes and PCs
+
+To be able to interpret our PC-axis we could ask the question of which genes have the most influence on each PC axis.  
+This information is contained in the variable loadings of the PCA, within the rotation value of the prcomp object.
+```{r pca_analysis_2, echo=FALSE}
+pc_loadings <- countVar.pca$rotation
+pc_loadings <- pc_loadings %>% 
+  tibble::as_tibble(rownames = "ensembl_gene_id")
+#print the result
+# pc_loadings
+```
+
+### Which are the top 10 genes with highest loading on PC1 or PC2?
+
+```{r pca_analysis_3}
+top_genes <- pc_loadings %>% 
+  # select only the PCs we are interested in
+  dplyr::select(ensembl_gene_id, PC1, PC2) %>%
+  # convert to a "long" format
+  tidyr::pivot_longer(matches("PC"), names_to = "PC", values_to = "loading") %>% 
+  # for each PC
+  dplyr::group_by(PC) %>% 
+  # arrange by descending order of loading
+  dplyr::arrange(desc(abs(loading))) %>% 
+  # take the 10 top rows
+  dplyr::slice(1:10) %>% 
+  # pull the gene column as a vector
+  dplyr::pull(ensembl_gene_id) %>% 
+  # ensure only unique genes are retained
+  unique()
+
+as.vector(rowData(deseq.ds)[top_genes,"gene_symbol"])
+```
+
+```{r pca_plot_3, fig.width=12, fig.height=5}
+top_loadings <- pc_loadings %>% 
+  dplyr::filter(ensembl_gene_id %in% top_genes) %>% 
+  dplyr::left_join(as_tibble(rowData(deseq.ds)[,c("ensembl_gene_id","gene_symbol")]))
+
+loadings_plot <- ggplot(top_loadings) +
+  geom_segment(aes(x = 0, y = 0, xend = PC1, yend = PC2), 
+               arrow = arrow(length = unit(0.1, "in")),
+               col = "brown") + xlab("PC1") + ylab("PC2") +
+  ggrepel::geom_text_repel(aes(x = PC1, y = PC2, label = gene_symbol), max.overlaps = 1000) + 
+  scale_x_continuous(expand = c(0.02, 0.02)) + theme_cowplot()
+
+cowplot::plot_grid(pca_plot1, loadings_plot, ncol = 2)
+```
+
+### PCA plot for each cell group {.tabset}
+
+```{r PCA for each cell line, results='asis', fig.width=6, fig.height=5, fig.align="center"}
+pcaCols <- scales::hue_pal()(length(unique(deseq.ds$donor_id)))
+i = 1
+for(cont in sort(unique(deseq.ds$cell_type))) {
+  
+  contrast <- cont %>% stringr::str_replace_all(., "neg", "-") %>% stringr::str_replace_all(., "pos", "+")
+  cat('####', contrast, '\n')
+  gene.vars.trt <- apply(log2(counts(deseq.ds[,str_detect(deseq.ds$cell_type,cont,negate=FALSE)], normalized = TRUE) + 1), 1, var)
+  geneVar.counts.trt <- log2(counts(deseq.ds[,str_detect(deseq.ds$cell_type,cont,negate=FALSE)], normalized = TRUE) + 1)
+  geneVar.counts.trt <- geneVar.counts.trt[order(gene.vars.trt, decreasing = TRUE)[1:1000],] # or all genes: nrow(geneVar.counts)
+  countVar.pca.trt <- prcomp(t(geneVar.counts.trt), center=TRUE, scale.=TRUE)
+  countVarPca.summary.trt <- summary(countVar.pca.trt)$importance
+  plt_obj_trt <- countVar.pca.trt$x %>% tibble::as_tibble() %>%
+             dplyr::mutate(sample_id = rownames(countVar.pca.trt$x)) %>% 
+             dplyr::left_join(., tibble::as_tibble(colData(deseq.ds)))
+  plt_pca_trt <- ggplot(plt_obj_trt, aes(x = PC1, y = PC2, col = donor_id)) + 
+    geom_point(aes(shape = sample_type), size = 3) + 
+    xlab(sprintf('PC1 (%s%%)', round(100*countVarPca.summary.trt[2,1], 1))) + 
+    ylab(sprintf('PC2 (%s%%)', round(100*countVarPca.summary.trt[2,2], 1))) + 
+    ggtitle(paste0("Cell group: ", unique(deseq.ds$cell_group[deseq.ds$cell_type == cont]))) + 
+    scale_color_manual(values=my_cols_3) + 
+    theme(legend.position="right", strip.background = element_rect(fill = "lightblue2"),
+        strip.text = element_text(colour = 'black', face = "bold")) + 
+    theme(axis.title.x=element_text(colour="black", size=12), axis.text.x=element_text(colour="black",size=10),
+        axis.title.y=element_text(colour="black", size=12), axis.text.y=element_text(colour="black", size=10),
+        legend.title=element_text(colour="black", size=12), legend.text=element_text(colour="black", size=10)) # +
+    # ggrepel::geom_text_repel(aes(label=sample_id), box.padding = 0.25, 
+    #                          point.padding = 0.25, size = 2.5, max.overlaps = 10,
+    #                          min.segment.length  = 0.2, segment.color = 'grey50')   
+  print(plt_pca_trt)
+  cowplot::ggsave2(plot = plt_pca_trt, filename = file.path(figure.path, paste0("PCA_",cont,".pdf")), width = 4.2, height = 4.2)
+  cat('\n\n\n')
+  i = i + 1 
+}
+```
+
+### PCA plot for each sample type {.tabset}
+
+```{r PCA for each sample type, results='asis', fig.width=6, fig.height=5, fig.align="center"}
+pcaCols <- scales::hue_pal()(length(unique(deseq.ds$donor_id)))
+i = 1
+for(cont in sort(unique(deseq.ds$sample_type))) {
+  
+  cat('####', cont, '\n')
+  gene.vars.trt <- apply(log2(counts(deseq.ds[,str_detect(deseq.ds$sample_type,cont,negate=FALSE)], normalized = TRUE) + 1), 1, var)
+  geneVar.counts.trt <- log2(counts(deseq.ds[,str_detect(deseq.ds$sample_type,cont,negate=FALSE)], normalized = TRUE) + 1)
+  geneVar.counts.trt <- geneVar.counts.trt[order(gene.vars.trt, decreasing = TRUE)[1:1000],] # or all genes: nrow(geneVar.counts)
+  countVar.pca.trt <- prcomp(t(geneVar.counts.trt), center=TRUE, scale.=TRUE)
+  countVarPca.summary.trt <- summary(countVar.pca.trt)$importance
+  plt_obj_trt <- countVar.pca.trt$x %>% tibble::as_tibble() %>%
+             dplyr::mutate(sample_id = rownames(countVar.pca.trt$x)) %>% 
+             dplyr::left_join(., tibble::as_tibble(colData(deseq.ds)))
+  plt_pca_trt <- ggplot(plt_obj_trt, aes(x = PC1, y = PC2, col = donor_id)) + 
+    geom_point(aes(shape = cell_group), size = 3) + 
+    xlab(sprintf('PC1 (%s%%)', round(100*countVarPca.summary.trt[2,1], 1))) + 
+    ylab(sprintf('PC2 (%s%%)', round(100*countVarPca.summary.trt[2,2], 1))) + 
+    ggtitle(paste0("sample type: ", unique(deseq.ds$sample_type[deseq.ds$sample_type == cont]))) + 
+    scale_color_manual(values=my_cols_3) + 
+    theme(legend.position="right", strip.background = element_rect(fill = "lightblue2"),
+        strip.text = element_text(colour = 'black', face = "bold")) + 
+    theme(axis.title.x=element_text(colour="black", size=12), axis.text.x=element_text(colour="black",size=10),
+        axis.title.y=element_text(colour="black", size=12), axis.text.y=element_text(colour="black", size=10),
+        legend.title=element_text(colour="black", size=12), legend.text=element_text(colour="black", size=10)) # +
+    # ggrepel::geom_text_repel(aes(label=sample_id), box.padding = 0.25, 
+    #                          point.padding = 0.25, size = 2.5, max.overlaps = 10,
+    #                          min.segment.length  = 0.2, segment.color = 'grey50')   
+  print(plt_pca_trt)
+  cowplot::ggsave2(plot = plt_pca_trt, filename = file.path(figure.path, paste0("PCA_",cont,".pdf")), width = 4.2, height = 4.2)
+  cat('\n\n\n')
+  i = i + 1 
+}
+```
+
+## Sample correlation analysis
+
+```{r, fig.width=8, fig.height=6}
+# PLOT: Sample correlation heatmap 
+norm_counts <- log2(counts(deseq.ds, normalized = TRUE) + 1)
+df <- colData(deseq.ds) %>% as.data.frame()
+col.pal1 = viridisLite::viridis(length(unique(colData(deseq.ds)[,'donor_id'])))
+names(col.pal1) = unique(colData(deseq.ds)[,'donor_id'])
+col.pal2 = c("navy", "red4")
+names(col.pal2) = unique(colData(deseq.ds)[,'sample_type'])
+col.pal3 = my_cols_3[1:length(unique(colData(deseq.ds)[,'cell_group']))]
+names(col.pal3) = unique(colData(deseq.ds)[,'cell_group'])
+heat.anno <- ComplexHeatmap::HeatmapAnnotation(Donor_id = df[,c("donor_id")],
+                                               Sample_type = df[,c("sample_type")], 
+                                               Cell_group = df[,c("cell_group")], 
+                                               col = list('Donor_id' = col.pal1, 'Sample_type' = col.pal2, 'Cell_group' = col.pal3))
+ComplexHeatmap::Heatmap(cor(norm_counts, method = "pearson"), name = 'Pearson\'s r', top_annotation = heat.anno, 
+                        clustering_method_columns = 'ward.D2', clustering_method_rows = 'ward.D2', 
+                        row_names_gp = gpar(fontsize = 7), column_names_gp = gpar(fontsize = 7), 
+                        show_row_names = FALSE, show_column_names = FALSE)
+```
+
+## Differential expression analysis
+
+### Comparisons between cell groups
+```{r, fig.width=12, fig.height=5}
+deseq.ds <- readr::read_rds(deseq2.rds)
+deseq.res <- list()
+deseq.ds$cell_type <- factor(deseq.ds$cell_type)
+design(deseq.ds) <- ~ cell_type
+deseq2.rds2 <- file.path(deseq2.path, 'deseq2_results_between_cell_groups.rds')
+
+if (!file.exists(deseq2.rds2)) {
+
+deseq.ds$cell_type <- droplevels(deseq.ds$cell_type)
+deseq.res <- DESeq(deseq.ds)
+#resultsNames(dds.temp); summary(dds.temp); mcols(dds.temp)$description
+
+# Iterate over all possible contrast combinations and add gene annotation
+deseq.results <- lapply(c("CD3posCD20pos","CD3posCD20neg"), function(jj) { 
+                 lapply(c("CD3posCD20neg","CD3negCD20pos"), function(kk) { 
+        if (!jj == kk) {
+    # Tidy results and add gene annotation
+    deseq.results <- results(deseq.res, contrast = c('cell_type', jj, kk)) %>%
+      tibble::as_tibble() %>%
+      dplyr::mutate(ensembl_gene_id = rownames(deseq.res),
+                    contrast = sprintf('%s_vs_%s', jj, kk),
+                    cond = dplyr::case_when(log2FoldChange > 0 & padj < 0.05 ~ 'Up-regulated',
+                                            log2FoldChange < 0 & padj < 0.05 ~ 'Down-regulated',
+                                            TRUE ~ 'Not significant')) %>%
+      dplyr::group_by(cond) %>%
+      dplyr::mutate(label = sprintf('%s (n=%s)', cond, n())) %>%
+      dplyr::left_join(., tibble::as_tibble(rowData(deseq.ds)[,1:6]))
+        }
+      }) %>% dplyr::bind_rows(.)     
+}) %>% dplyr::bind_rows(.) %>% dplyr::ungroup(.)
+
+  deseq.results$contrast <- deseq.results$contrast %>% 
+                              stringr::str_replace_all(., "neg", "-") %>% 
+                              stringr::str_replace_all(., "pos", "+") %>% 
+                              stringr::str_replace_all(., "_", " ")
+
+  write_rds(deseq.results, file = deseq2.rds2)
+} else {
+  deseq.results <- read_rds(deseq2.rds2)
+}
+
+## PLOT: Check p-value distributions
+deseq.results %>%
+  ggplot(aes(x = pvalue)) +
+  geom_histogram() +
+  facet_wrap(~contrast, ncol = 3) + cowplot::theme_cowplot()
+```
+
+### {.tabset}
+
+Genes were considered to be differential if `p.adjusted <= 0.05`.
+For each treatment, genes with either top 10 lowest adjusted p-values or top 10 highest absolute values of log2FoldChange were highlighted. 
+
+```{r, results='asis', fig.width=6, fig.height=5}
+# Filter DEseq results
+deseq.results <- deseq.results %>% filter(!is.na(padj)) %>% ungroup 
+
+# Prepare vulcano plot labels
+volcano.labels <- deseq.results %>%
+  filter(!is.na(padj)) %>%
+  group_by(contrast, cond) %>%
+  arrange(padj) %>%
+  filter(padj < 0.05) %>%
+  filter(abs(log2FoldChange) > 0) %>%
+  mutate(rank_padj = 1:length(padj)) %>%
+  arrange(desc(abs(log2FoldChange)))  %>%
+  mutate(rank_log2fc = 1:length(log2FoldChange)) %>%
+  filter(rank_padj <= 15 | rank_log2fc <= 15) 
+
+# PLOT: Volcano plots for all contrasts
+for(cont in unique(deseq.results$contrast)) {
+  
+  cat('####', cont, '\n')
+  gg.deseqVolcanoPlot <- deseq.results %>%
+    filter(contrast == cont) %>% 
+    dplyr::mutate(label = factor(label, levels = c(unique(label[str_detect(label, "Up-regulated")]),
+                                                   unique(label[str_detect(label, "Down-regulated")]),
+                                                   unique(label[str_detect(label, "Not significant")])))) %>% 
+    ggplot(aes(x = log2FoldChange, 
+               y = pmin(-log10(padj), 305),  # cap padj == 0 (-log10 = Inf) so those genes render at their true (capped) position instead of being dropped
+               col = label)) + geom_point() +
+    facet_wrap(~contrast, scales = 'free') + 
+    geom_hline(yintercept = -log10(0.05), linetype = 'dashed') +
+    geom_vline(xintercept = 0, linetype = 'dashed') +
+    scale_color_manual(values = c("#50A315", "#E16A86", 'grey')) +
+    geom_text_repel(data = filter(volcano.labels, contrast == cont, 
+                                  !gene_symbol %in% c("MS4A1","CD3D","CD3E","CD3G")), 
+                    size = 2, aes(label = gene_symbol), max.overlaps = Inf, show.legend = FALSE, col = 'black',
+                    point.padding = 0.2, nudge_x = .15, nudge_y = .5, segment.linetype = 2, segment.curvature = -1e-20, 
+                    seed = 42, arrow = arrow(length = unit(0.015, "npc"))) +
+    geom_text_repel(data = deseq.results %>% filter(contrast == cont, 
+                                                    gene_symbol %in% c("MS4A1","CD3D","CD3E","CD3G")), 
+                    size = 2, aes(label = gene_symbol), max.overlaps = Inf, show.legend = FALSE, col = 'blue',  
+                    segment.linetype = 2, min.segment.length = 0, seed = 42, box.padding = 0.5, nudge_y = .5) +
+    xlab(bquote(~Log[2]~ 'fold change')) + ylab(bquote(~-Log[10]~italic(P))) + 
+    theme(legend.position="top", strip.background = element_rect(fill = "lightblue2"),
+          strip.text = element_text(colour = 'black', face = "bold")) + 
+    guides(color=guide_legend(nrow=2, byrow=TRUE))
+  print(gg.deseqVolcanoPlot)
+  cat('\n\n\n')
+}
+```
+
+### DE analysis - result table
+Results of differential gene expression between between any two conditions presented above (the condition to the right of **\_vs\_** in the `contrast` column was used as reference/baseline for each DE analysis). `baseMean` is the mean of normalized counts across all samples. This table is ranked by adjusted P value (`padj`). `label` (Up-regulated, Down-regulated, Not significant) indicates the direction of expression change in the corresponding condition (e.g. `CD3+CD20+`) for a contrast (e.g. `CD3+CD20+_vs_CD3+CD20-`).  
+
+```{r download DESeq2 results}
+deseq.results %>% ungroup() %>% tibble::as_tibble() %>%
+            dplyr::select(contrast, gene_symbol, label, baseMean, log2FoldChange, padj) %>% 
+            group_by(contrast) %>%
+            dplyr::arrange(padj) %>%
+            dplyr::mutate(contrast = factor(contrast)) %>%
+            dplyr::mutate(label = factor(label)) %>% 
+            download_this(
+            output_name = "DESeq2_DE_results_between_cell_groups",
+            output_extension = ".xlsx",
+            button_label = "Download DESeq2 result table",
+            button_type = "default",
+            has_icon = TRUE,
+            icon = "fa fa-save"
+  )
+```
+
+```{r explore DESeq2 results}
+DT::datatable(deseq.results %>% ungroup() %>% tibble::as_tibble() %>%
+            dplyr::select(contrast, gene_symbol, label, baseMean, log2FoldChange, padj) %>% 
+            group_by(contrast) %>%
+            dplyr::arrange(padj) %>%
+            dplyr::mutate(contrast = factor(contrast)) %>%
+            dplyr::mutate(label = factor(label))
+            , rownames = FALSE, filter = 'top') %>%
+            DT::formatRound(columns=c('baseMean', 'log2FoldChange'), mark = "", digits=2)
+```
+
+### Comparisons between sample types for each cell group
+```{r, fig.width=12, fig.height=5}
+deseq.ds <- readr::read_rds(deseq2.rds)
+deseq.res <- list()
+deseq.ds$sample_type <- factor(deseq.ds$sample_type)
+design(deseq.ds) <- ~ sample_type
+deseq2.rds3 <- file.path(deseq2.path, 'DESeq2_DE_results_between_sample_types_for_each_cell_group.rds')
+
+if (!file.exists(deseq2.rds3)) {
+
+  for (cond in unique(deseq.ds$cell_type)) {
+  dds.temp <- deseq.ds %>% dplyr::filter(cell_type %in% c(cond))
+  dds.temp$sample_type <- droplevels(dds.temp$sample_type)
+  dds.temp$sample_type <- relevel(dds.temp$sample_type, ref = "PBMC")
+  dds.temp <- DESeq(dds.temp)
+  deseq.res[[cond]] <- dds.temp
+  #resultsNames(deseq.res); summary(deseq.res); mcols(deseq.res)$description
+}
+
+# Iterate over all possible contrast combinations and add gene annotation
+deseq.results <- lapply(unique(deseq.ds$cell_type), function(ii) { 
+                 lapply(c("CSF"), function(jj) { 
+                 lapply(c("PBMC"), function(kk) { 
+        if (!jj == kk) {
+    # Tidy results and add gene annotation
+    deseq.results <- results(deseq.res[[ii]], contrast = c('sample_type', jj, kk)) %>%
+      tibble::as_tibble() %>%
+      dplyr::mutate(ensembl_gene_id = rownames(deseq.res[[ii]]),
+                    contrast = sprintf('%s: %s_vs_%s', ii, jj, kk),
+                    cond = dplyr::case_when(log2FoldChange > 0 & padj < 0.05 ~ 'Up-regulated',
+                                            log2FoldChange < 0 & padj < 0.05 ~ 'Down-regulated',
+                                            TRUE ~ 'Not significant')) %>%
+      dplyr::group_by(cond) %>%
+      dplyr::mutate(label = sprintf('%s (n=%s)', cond, n())) %>%
+      dplyr::left_join(., tibble::as_tibble(rowData(deseq.ds)[,1:6]))
+        }
+      }) %>% dplyr::bind_rows(.)     
+  }) %>% dplyr::bind_rows(.) 
+}) %>% dplyr::bind_rows(.) %>% dplyr::ungroup(.)
+
+  deseq.results$contrast <- deseq.results$contrast %>% 
+                              stringr::str_replace_all(., "neg", "-") %>% 
+                              stringr::str_replace_all(., "pos", "+") %>% 
+                              stringr::str_replace_all(., "_", " ")
+  
+  write_rds(deseq.results, file = deseq2.rds3)
+} else {
+  deseq.results <- read_rds(deseq2.rds3)
+}
+
+## PLOT: Check p-value distributions
+deseq.results %>%
+  ggplot(aes(x = pvalue)) +
+  geom_histogram() +
+  facet_wrap(~contrast, ncol = 3) + cowplot::theme_cowplot()
+```
+
+### {.tabset}
+
+Genes were considered to be differential if `p.adjusted <= 0.05`.
+For each treatment, genes with either top 10 lowest adjusted p-values or top 10 highest absolute values of log2FoldChange were highlighted. 
+
+```{r, results='asis', fig.width=6, fig.height=5}
+# Filter DEseq results
+deseq.results <- deseq.results %>% filter(!is.na(padj)) %>% ungroup 
+
+# Prepare vulcano plot labels
+volcano.labels <- deseq.results %>%
+  filter(!is.na(padj)) %>%
+  group_by(contrast, cond) %>%
+  arrange(padj) %>%
+  filter(padj < 0.05) %>%
+  filter(abs(log2FoldChange) > 0) %>%
+  mutate(rank_padj = 1:length(padj)) %>%
+  arrange(desc(abs(log2FoldChange)))  %>%
+  mutate(rank_log2fc = 1:length(log2FoldChange)) %>%
+  filter(rank_padj <= 15 | rank_log2fc <= 15) 
+
+# PLOT: Volcano plots for all contrasts
+for(cont in unique(deseq.results$contrast)) {
+  
+  cat('####', cont, '\n')
+  gg.deseqVolcanoPlot <- deseq.results %>%
+    filter(contrast == cont) %>% 
+    dplyr::mutate(label = factor(label, levels = c(unique(label[str_detect(label, "Up-regulated")]),
+                                                   unique(label[str_detect(label, "Down-regulated")]),
+                                                   unique(label[str_detect(label, "Not significant")])))) %>% 
+    ggplot(aes(x = log2FoldChange,  y = -log10(padj), col = label)) + geom_point() +
+    facet_wrap(~contrast, scales = 'free') + 
+    geom_hline(yintercept = -log10(0.05), linetype = 'dashed') +
+    geom_vline(xintercept = 0, linetype = 'dashed') +
+    scale_color_manual(values = c("#50A315", "#E16A86", 'grey')) +
+    geom_text_repel(data = dplyr::filter(volcano.labels, contrast == cont), 
+                    aes(label = gene_symbol), max.overlaps = Inf, show.legend = FALSE, col = 'black', size = 2, 
+                    point.padding = 0.2, nudge_x = .15, nudge_y = .5, segment.linetype = 2, segment.curvature = -1e-20, 
+                    seed = 42, arrow = arrow(length = unit(0.015, "npc"))) +
+    xlab(bquote(~Log[2]~ 'fold change')) + ylab(bquote(~-Log[10]~italic(P))) + 
+    theme(legend.position="top", strip.background = element_rect(fill = "lightblue2"),
+          strip.text = element_text(colour = 'black', face = "bold")) + 
+    guides(color=guide_legend(nrow=2, byrow=TRUE))
+  print(gg.deseqVolcanoPlot)
+  cat('\n\n\n')
+}
+```
+
+### DE analysis - result table
+Results of differential gene expression between between any two conditions presented above (the condition to the right of **\_vs\_** in the `contrast` column was used as reference/baseline for each DE analysis). `baseMean` is the mean of normalized counts across all samples. This table is ranked by adjusted P value (`padj`). `label` (Up-regulated, Down-regulated, Not significant) indicates the direction of expression change in the corresponding condition (e.g. `CSF`) for a contrast (e.g. `CD3posCD20pos-CSF_vs_PBMC`).  
+
+```{r}
+deseq.results %>% ungroup() %>% tibble::as_tibble() %>%
+            dplyr::select(contrast, gene_symbol, label, baseMean, log2FoldChange, padj) %>% 
+            group_by(contrast) %>%
+            dplyr::arrange(padj) %>%
+            dplyr::mutate(contrast = factor(contrast)) %>%
+            dplyr::mutate(label = factor(label)) %>% 
+            download_this(
+            output_name = "DESeq2_DE_results_between_sample_types_for_each_cell_group",
+            output_extension = ".xlsx",
+            button_label = "Download DESeq2 result table",
+            button_type = "default",
+            has_icon = TRUE,
+            icon = "fa fa-save"
+  )
+```
+
+```{r}
+DT::datatable(deseq.results %>% ungroup() %>% tibble::as_tibble() %>%
+            dplyr::select(contrast, gene_symbol, label, baseMean, log2FoldChange, padj) %>% 
+            group_by(contrast) %>%
+            dplyr::arrange(padj) %>%
+            dplyr::mutate(contrast = factor(contrast)) %>%
+            dplyr::mutate(label = factor(label))
+            , rownames = FALSE, filter = 'top') %>%
+            DT::formatRound(columns=c('baseMean', 'log2FoldChange'), mark = "", digits=2)
+```
+
+```{r plot genes with CITE-seq data}
+library(Seurat)
+library(SCpubr)
+library(scCustomize)
+library(tidyverse)
+library(ggpubr)
+################# ################# #################
+seuset <- readRDS("<PROJECT_DIR>/output/rda/CD3CD20_CITE-seq.rds")
+#scales::show_col(colorspace::qualitative_hcl(2))
+#################
+gene_list_plot <- c("MS4A1", "IGHM", "BANK1", "TNFRSF13C", "HLA-DMB", "GZMK")
+p <- Stacked_VlnPlot(seurat_object = seuset, features = gene_list_plot, x_lab_rotate = TRUE, colors_use = c("#E16A86", "#00AD9A"),
+                     group.by = "cell_type.wsnn", split.by = "condition")
+cowplot::ggsave2(plot = p, filename = "output/figures/MS4A1_GZMK.Stacked_VlnPlot.pdf", width=7, height=6, dpi=500)
+#################
+gene_list_plot <- c("HLA-A", "HLA-B", "HLA-E", "B2M")
+p <- Stacked_VlnPlot(seurat_object = seuset, features = gene_list_plot, x_lab_rotate = TRUE, colors_use = c("#E16A86", "#00AD9A"),
+                     group.by = "cell_type.wsnn", split.by = "condition")
+cowplot::ggsave2(plot = p, filename = "output/figures/HLA_B2M.Stacked_VlnPlot.pdf", width=7, height=4, dpi=500)
+################# ################# #################
+df <- as.data.frame(seuset@meta.data)
+df$MS4A1 <- GetAssayData(seuset)["MS4A1",]
+df$IGHM <- GetAssayData(seuset)["IGHM",]
+df$BANK1 <- GetAssayData(seuset)["BANK1",]
+df$TNFRSF13C <- GetAssayData(seuset)["TNFRSF13C",]
+df$HLADMB <- GetAssayData(seuset)["HLA-DMB",]
+df$GZMK <- GetAssayData(seuset)["GZMK",]
+temp <- df %>%
+  dplyr::filter(stringr::str_detect(cell_type.wsnn, c("B cells"))) %>% # "CD[348]\\+"
+  dplyr::select(cell_type.wsnn, condition, MS4A1, IGHM, BANK1, TNFRSF13C, HLADMB, GZMK) %>%
+  pivot_longer(!c(cell_type.wsnn, condition), names_to = "Gene", values_to = "Expression")
+
+# Box plot facetted by "dose"
+p <- ggboxplot(temp, x = "condition", y = "Expression", color = "condition", ggtheme = theme_pubr(),
+               palette = c("#00AD9A","#E16A86"), add = "boxplot", add.params = list(size = 0.1, jitter = 0.05),
+               facet.by = "Gene", short.panel.labs = TRUE) + xlab("") + ylab("Normalized expression") 
+# Use only p.format as label. Remove method name.
+p <- p + stat_compare_means(label = "p.format", method = "wilcox.test", label.x = 1.3, label.y = 5.4)
+cowplot::ggsave2(plot = p, filename = "output/figures/MS4A1_GZMK.Boxplot.pdf", width=7, height=6, dpi=500)
+```
+
+```{r print significant genes, eval=FALSE}
+table(deseq2.results$contrast)
+
+temp <- deseq2.results %>% filter(contrast == "CD3+CD20+_vs_CD3+CD20-") %>%
+  filter(log2FoldChange < 0, padj < 0.05)  %>% arrange(padj) %>% select(gene_symbol) %>% unlist() %>% as.vector() 
+
+length(temp)
+
+cat(temp, sep = ", ")
+```
+

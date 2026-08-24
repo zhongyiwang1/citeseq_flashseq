@@ -1,0 +1,119 @@
+# Title  : config.yaml
+# Role   : associated code sourced by the analysis scripts
+# Purpose: Configuration for the CITE-seq pipeline (CITEseq_analysis.Rmd).
+# Author : Zhongyi Wang <zhongyi.wang@novartis.com>
+# Date   : 2026-07-28
+# Note   : Internal filesystem paths were replaced with placeholders
+#          (<PROJECT_DIR>, <RAW_DATA_DIR>, <ANALYSIS_UTILS>, <PIPELINE_DIR>,
+#          <SEQ_RUN>, <USER_DIR>, <HOME>) for public release.
+# 0 general info ----------------------------------------------------------------------------------
+
+title: CITE-seq
+
+authors:
+  - Zhongyi Wang
+
+# list out antibodies exactly as how they are labeled from cellranger
+# if antibodies are labeled with underscores, convert them to dashes like below.
+
+antibody_list:
+  - CD45RA
+  - CD45RO
+  - CD57
+  - CD62L
+  - CD95
+  - CD127
+  - CD69-1
+  - CD25
+  - CD154
+  - KLRG1-1
+  - CD107a
+  - CD152
+  - CD223
+  - CD279
+  - TIGIT-1
+  - CD3
+  - CD4-1
+  - CD8
+  - CD19-1
+  - CD22-1
+  - CD155
+  - CD183
+  - CD197
+  - CD27-1
+  - CD39
+  - CD49b
+  - HLA-DR
+  - mIgG1-k-MOPC-21
+  - CD226-1
+  - CD278
+  - CD20
+  - CD14-1
+  - CD56
+  - CXCR5-1
+  - CCR6-1
+  - CD44-1
+  - CD48-1
+  - CD357
+  - CD366
+  - CD103
+  - CD1c
+  - CD275
+
+assembly: "hg38"
+
+# 1 preprocessing ---------------------------------------------------------------------------------
+
+# list the names of your samples to process.
+samples2process:
+  - donor1
+  - donor2
+  - donor3
+  - donor4
+  - donor5
+  - donor6
+  - donor7
+  - donor8
+  - donor9
+  - donor10
+  - donor11
+  - donor12
+  - donor13
+  - donor14
+  - donor15
+  - donor16
+
+# save or don't save seurat object with cell cycle regression
+cell_cycle_regression: FALSE # [TRUE, FALSE]
+
+# See QC metrics at these percentiles.
+metadataQuants:
+  - 0
+  - 0.25
+  - 0.5
+  - 0.75
+  - 0.95
+  - 1
+
+# filtering criteria
+percentMitoFilt: 10
+minCells: 20
+minFeatures: 200
+
+# principle components to calculate for each sample
+nPCs: 50
+
+# visualize cell cycle states versus expression level of these cell cycle genes.
+cc_genes:
+  - TOP2A
+  - MKI67
+  - UBE2C
+  - HMGB2
+  - TUBB4B
+  - RRM2
+  - NASP
+  - USP1
+  - PCNA
+  - MCM6
+
+
