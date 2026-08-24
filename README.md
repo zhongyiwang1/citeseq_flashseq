@@ -110,3 +110,12 @@ code release: per-donor VDJ contig annotations (`data/vdj/donor*/filtered_contig
 All `output/rda/*.rds` and `output/deseq2/*.rds` paths are produced by running the
 scripts themselves; the released objects are provided under `CITEseq/processed/`
 and `FLASHseq/processed/`.
+
+## License
+
+The code in this repository is released under the MIT License — see
+[`LICENSE`](LICENSE).
+
+The reference annotation tables under `lib/anno/` and `lib/annotation/` are
+redistributed from their original sources (Ensembl, HGNC) and remain subject to
+those sources' own terms.
